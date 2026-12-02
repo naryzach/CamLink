@@ -59,20 +59,45 @@ fun SettingsTab(p: PermissionActions) {
 
         Section("Camera Wi-Fi") {
             Text(
-                "When Bluetooth is connected, CamLink wakes and joins your camera's 5 GHz Wi-Fi automatically for Live View and photo transfer (exclude CamLink from any VPN such as Tailscale split tunneling). " +
-                    "Leave the address blank unless connecting over a manual network.",
+                "With Bluetooth paired, CamLink wakes and joins your camera's 5 GHz Wi-Fi automatically (exclude CamLink from any VPN such as Tailscale split tunneling). " +
+                    "To connect from scratch without Bluetooth, open \"Connect to smartphone\" on the camera and enter its Wi-Fi name and password below.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedTextField(
+                value = settings.wifiSsid,
+                onValueChange = { v -> CameraPrefs.update { it.copy(wifiSsid = v.trim()) } },
+                label = { Text("Direct Wi-Fi network name / SSID (optional)") },
+                placeholder = { Text("EOSR6m2-...") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = settings.wifiPass,
+                onValueChange = { v -> CameraPrefs.update { it.copy(wifiPass = v) } },
+                label = { Text("Direct Wi-Fi password (optional)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
                 value = settings.cameraIp,
                 onValueChange = { v -> CameraPrefs.update { it.copy(cameraIp = v.trim()) } },
-                label = { Text("Camera address (optional)") },
-                placeholder = { Text("192.168.1.20") },
+                label = { Text("Camera IP address (optional)") },
+                placeholder = { Text("192.168.1.2") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
+            Text("Default RAW (.CR3) download format", style = MaterialTheme.typography.labelLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "JPEG + RAW").forEach { (key, label) ->
+                    FilterChip(
+                        selected = settings.downloadMode == key,
+                        onClick = { CameraPrefs.update { it.copy(downloadMode = key) } },
+                        label = { Text(label) },
+                    )
+                }
+            }
         }
 
         Section("GPS") {

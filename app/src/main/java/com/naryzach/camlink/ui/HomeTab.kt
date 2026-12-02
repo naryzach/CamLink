@@ -38,11 +38,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.Settings
+import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.link.GeoText
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
 import com.naryzach.camlink.link.Phase
 import com.naryzach.camlink.link.SentFix
+import com.naryzach.camlink.sync.AutoBackupController
+import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.delay
 
 /** The first tab: is the camera connected, is GPS flowing, pause/resume, and a nudge to finish setup. */
@@ -50,6 +53,10 @@ import kotlinx.coroutines.delay
 fun HomeTab(p: PermissionActions, onOpenSettings: () -> Unit, onOpenLive: () -> Unit) {
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     val status by LinkBus.status.collectAsStateWithLifecycle()
+    val wifiHub by CameraWifiHub.state.collectAsStateWithLifecycle()
+    val syncConfig by SyncPrefs.config.collectAsStateWithLifecycle()
+    val autoUi by AutoBackupController.ui.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val now = rememberNow()
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -68,12 +75,38 @@ fun HomeTab(p: PermissionActions, onOpenSettings: () -> Unit, onOpenLive: () -> 
                 Column(Modifier.weight(1f)) {
                     Text("Live view and settings", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Over Wi-Fi: see what the camera sees, change ISO, aperture and shutter speed, take photos and set the clock.",
+                        if (wifiHub.phase == CameraWifiHub.PhaseState.Connected)
+                            "Camera Wi-Fi active (${wifiHub.model}) — opens instantly."
+                        else
+                            "Over 5 GHz Wi-Fi: see what the camera sees, change ISO, aperture, shutter, drive & AF, take photos and sync clock.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (wifiHub.phase == CameraWifiHub.PhaseState.Connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 FilledTonalButton(onClick = onOpenLive, modifier = Modifier.padding(start = 12.dp)) { Text("Open") }
+            }
+        }
+
+        if (syncConfig.isConfigured) {
+            Card(Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-backup while shooting", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (syncConfig.autoBackupWhileShooting)
+                                autoUi.statusMessage.ifEmpty { "Pulling full-quality originals to ${syncConfig.host} (${autoUi.sessionCount} this session)" }
+                            else
+                                "Off · Turn on to back up every shot in full quality (RAW/JPEG) as you shoot.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (syncConfig.autoBackupWhileShooting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = syncConfig.autoBackupWhileShooting,
+                        onCheckedChange = { AutoBackupController.setLiveAutoBackup(context, it) },
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
             }
         }
 

@@ -44,8 +44,11 @@ object Eos {
     const val DEST_CARD = 1
     const val DEST_PC = 4
 
+    const val EVENT_OBJECT_ADDED_EX = 0xC181
     const val EVENT_PROP_CHANGED = 0xC189
     const val EVENT_AVAIL_LIST = 0xC18A
+    const val EVENT_OBJECT_ADDED_EX64 = 0xC1A7
+    const val EVENT_OBJECT_ADDED_NEW = 0xC1A9
 
     /** The data of SetDevicePropValueEx: its own length (12), the property, the new value. */
     fun setPropPayload(prop: Int, value: Int): ByteArray =
@@ -57,6 +60,9 @@ sealed interface EosEvent {
 
     /** The values the camera will currently accept for [prop], as codes. */
     data class AvailList(val prop: Int, val values: List<Int>) : EosEvent
+
+    /** Emitted when the camera writes a new photo/video to its card (0xC1A9, 0xC1A7, or 0xC181). */
+    data class ObjectAdded(val handle: Int, val storageId: Int, val format: Int, val sizeBytes: Long) : EosEvent
 
     data class Other(val type: Int, val payload: ByteArray) : EosEvent
 }
@@ -84,6 +90,27 @@ object EosEvents {
                         p += 4
                     }
                     events += EosEvent.AvailList(prop, values)
+                }
+                Eos.EVENT_OBJECT_ADDED_NEW -> if (size >= 28) {
+                    // Verified in R6 II capture: +8 handle(u32), +12 format(u16/u32), +20 size(u64)
+                    val handle = b.getInt(offset + 8)
+                    val format = b.getShort(offset + 12).toInt() and 0xFFFF
+                    val sizeBytes = b.getLong(offset + 20)
+                    events += EosEvent.ObjectAdded(handle, 0, format, sizeBytes)
+                }
+                Eos.EVENT_OBJECT_ADDED_EX64 -> if (size >= 32) {
+                    val handle = b.getInt(offset + 8)
+                    val storageId = b.getInt(offset + 12)
+                    val format = b.getShort(offset + 16).toInt() and 0xFFFF
+                    val sizeBytes = b.getLong(offset + 24)
+                    events += EosEvent.ObjectAdded(handle, storageId, format, sizeBytes)
+                }
+                Eos.EVENT_OBJECT_ADDED_EX -> if (size >= 28) {
+                    val handle = b.getInt(offset + 8)
+                    val storageId = b.getInt(offset + 12)
+                    val format = b.getShort(offset + 16).toInt() and 0xFFFF
+                    val sizeBytes = b.getInt(offset + 24).toLong() and 0xFFFF_FFFFL
+                    events += EosEvent.ObjectAdded(handle, storageId, format, sizeBytes)
                 }
                 else -> events += EosEvent.Other(type, data.copyOfRange(offset + 8, end))
             }

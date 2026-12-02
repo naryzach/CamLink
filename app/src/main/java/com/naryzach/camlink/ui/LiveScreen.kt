@@ -107,10 +107,11 @@ fun LiveScreen(onClose: () -> Unit) {
             LiveController.Phase.Idle, LiveController.Phase.Connecting -> StatusBlock(ui.message.ifEmpty { "Connecting…" }, busy = true)
             LiveController.Phase.Failed -> {
                 StatusBlock(ui.message, busy = false)
-                Button(onClick = { LiveController.disconnect(); LiveController.connect(context) }, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
+                Button(onClick = { LiveController.retry(context) }, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
                 Text(
-                    "When Bluetooth is connected, CamLink wakes and joins the camera's Wi-Fi automatically. " +
-                        "Make sure the camera is awake on the shooting screen and CamLink is excluded from any VPN (such as Tailscale split tunneling).",
+                    "When Bluetooth is connected, CamLink wakes and joins the camera's 5 GHz Wi-Fi automatically. " +
+                        "Without Bluetooth, you can enter your camera's Wi-Fi name & password under Settings → Camera Wi-Fi (from the camera's \"Connect to smartphone\" screen). " +
+                        "Make sure CamLink is excluded from any VPN (such as Tailscale split tunneling).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -45,6 +45,8 @@ import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.math.min
 
 /**
@@ -59,19 +61,19 @@ class LinkService : Service() {
 
     /** The phone's connection to the camera's own Wi-Fi network while the live view or a transfer needs it. */
     private var cameraNetwork: CameraNetwork? = null
+    private val wifiMutex = Mutex()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     /**
      * Camera Connect's whole Wi-Fi hand-off, with nothing typed: ask the camera (over Bluetooth) for its network name and password, tell it to start
-     * the network, wait the time it asked for, join with the exact hardware address, and send this app's traffic over that network.
-     * Needs Android's "allow this app to connect" tap the first time (only while CamLink is on the screen) and CamLink left out of any non-bypassable VPN.
+     * the network, join as soon as the AP begins beaconing, and send camera traffic over that network.
      */
     private suspend fun acquireCameraWifi(
         session: CanonSession,
         forceWpa2: Boolean = false,
         onStatus: (String) -> Unit = {},
-    ): WifiHandoffResult {
+    ): WifiHandoffResult = wifiMutex.withLock {
         cameraNetwork?.let { existing ->
             existing.bindProcess()
             return WifiHandoffResult.Joined(existing)
@@ -89,16 +91,17 @@ class LinkService : Service() {
         val phoneWpa3 = runCatching { wifiManager?.isWpa3SaeSupported == true }.getOrDefault(false)
         val useWpa3 = !forceWpa2 && phoneWpa3 && (com.naryzach.camlink.canon.CanonProtocol.WIFI_SECURITY_WPA3 in ap.securityTypes)
 
+        val tStart = System.currentTimeMillis()
         onStatus("Waking camera Wi-Fi…")
         // plain 01 starts the camera's default (WPA3 on R6 II); 04 09 00 00 00 explicitly asks for security type 9 (WPA2-PSK)
         var started = session.wifi.start(wpa2 = !useWpa3)
         if (started is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused && started.subCode == 7) {
-            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); retrying in 3 s")
+            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); retrying in 2 s")
             onStatus("Camera Wi-Fi busy, retrying…")
-            delay(3_000)
+            delay(2_000)
             started = session.wifi.start(wpa2 = !useWpa3)
         }
-        LinkBus.log("wifi handoff: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started")
+        LinkBus.log("wifi handoff: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started (${System.currentTimeMillis() - tStart}ms)")
         if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
             val detail = when (started) {
                 is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused ->
@@ -107,7 +110,9 @@ class LinkService : Service() {
             }
             return WifiHandoffResult.Failed(detail)
         }
-        delay(ap.waitMs.toLong())
+        // Android's WifiNetworkSpecifier actively scans until the AP beacon appears, so start scanning early instead of sleeping the full 6 s
+        val preWait = minOf(ap.waitMs.toLong(), 1_200L).coerceAtLeast(300L)
+        delay(preWait)
         onStatus("Joining ${ap.ssid}…")
         val joined = CameraWifi.join(
             applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
@@ -120,11 +125,11 @@ class LinkService : Service() {
         }
         cameraNetwork = joined
         val bound = joined.bindProcess()
-        LinkBus.log("wifi handoff: joined ${ap.ssid}, camera at ${joined.host}, bound=$bound")
+        LinkBus.log("wifi handoff: joined ${ap.ssid}, camera at ${joined.host}, bound=$bound (total ${System.currentTimeMillis() - tStart}ms)")
         return WifiHandoffResult.Joined(joined)
     }
 
-    private suspend fun releaseCameraWifi(session: CanonSession?) {
+    private suspend fun releaseCameraWifi(session: CanonSession?) = wifiMutex.withLock {
         cameraNetwork?.close()
         cameraNetwork = null
         val stopped = session?.wifi?.stop()

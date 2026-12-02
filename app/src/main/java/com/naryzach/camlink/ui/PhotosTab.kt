@@ -90,6 +90,7 @@ private val DATE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Local
 fun PhotosTab() {
     var source by rememberSaveable { mutableStateOf(PhotoSource.Camera) }
     val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
+    val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
     val backedUpPhotos = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp } }
 
     Column(
@@ -104,7 +105,7 @@ fun PhotosTab() {
             FilterChip(
                 selected = source == PhotoSource.Phone,
                 onClick = { source = PhotoSource.Phone },
-                label = { Text(if (savedPhotos.isEmpty()) "On phone" else "On phone (${savedPhotos.size})") },
+                label = { Text(if (onPhonePhotos.isEmpty()) "On phone" else "On phone (${onPhonePhotos.size})") },
             )
             FilterChip(
                 selected = source == PhotoSource.Backed,
@@ -116,14 +117,14 @@ fun PhotosTab() {
         when (source) {
             PhotoSource.Camera -> CameraPhotosSection(savedPhotos)
             PhotoSource.Phone -> SavedPhotosGrid(
-                photos = savedPhotos,
+                photos = onPhonePhotos,
                 emptyTitle = "No photos downloaded yet",
-                emptyHint = "Connect on the \"On camera\" tab to browse your memory cards and download JPEGs or RAW files to this phone.",
+                emptyHint = "Connect on the \"On camera\" tab to browse your memory cards and download JPEGs, original RAW (.CR3) files, or both.",
             )
             PhotoSource.Backed -> SavedPhotosGrid(
                 photos = backedUpPhotos,
                 emptyTitle = "Nothing backed up yet",
-                emptyHint = "Configure your SFTP server on the Sync tab to automatically back up downloaded photos and track what is safe to clear from your card.",
+                emptyHint = "Configure your SFTP server on the Sync tab to automatically back up full-quality shots as you shoot, or back up your entire card.",
             )
         }
     }
@@ -137,8 +138,24 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     var selectedHandles by remember { mutableStateOf(emptySet<Int>()) }
     var inspecting by remember { mutableStateOf<CameraMediaItem?>(null) }
 
-    val downloadedNames = remember(savedPhotos) { savedPhotos.map { it.sourceFilename }.toSet() }
+    val downloadedNames = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone }.map { it.sourceFilename }.toSet() }
     val backedUpNames = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp }.map { it.sourceFilename }.toSet() }
+
+    // Always-visible RAW download format selector (before AND during camera connection)
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("RAW download:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "JPEG + RAW").forEach { (key, label) ->
+            FilterChip(
+                selected = settings.downloadMode == key,
+                onClick = { CameraPrefs.update { it.copy(downloadMode = key) } },
+                label = { Text(label) },
+            )
+        }
+    }
 
     when (ui.phase) {
         PhotosController.Phase.Idle -> {
@@ -146,7 +163,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Browse your camera's cards", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Connects automatically over 5 GHz Wi-Fi (no password typing), lists your SD cards, and downloads JPEGs or full-resolution JPEGs converted from CR3 RAW.",
+                        "Connects automatically over 5 GHz Wi-Fi (or direct Wi-Fi from Settings), lists your SD cards, and downloads JPEGs, original RAW (.CR3) files, or both.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -172,7 +189,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Could not connect", style = MaterialTheme.typography.titleMedium)
                     Text(ui.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { PhotosController.disconnect(); PhotosController.connect(context) }, modifier = Modifier.fillMaxWidth()) {
+                    Button(onClick = { PhotosController.retry(context) }, modifier = Modifier.fillMaxWidth()) {
                         Text("Try again")
                     }
                 }
@@ -201,22 +218,6 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 }
                 OutlinedButton(onClick = { selectedHandles = emptySet(); PhotosController.disconnect() }, enabled = ui.download == null) {
                     Text("Done")
-                }
-            }
-
-            // RAW download format preference
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("RAW as:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                listOf("jpeg" to "JPEG", "raw" to "CR3", "both" to "Both").forEach { (key, label) ->
-                    FilterChip(
-                        selected = settings.downloadMode == key,
-                        onClick = { CameraPrefs.update { it.copy(downloadMode = key) } },
-                        label = { Text(label) },
-                    )
                 }
             }
 
@@ -312,8 +313,8 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
             thumbPath = ui.thumbPaths[item.handle],
             downloadMode = settings.downloadMode,
             busy = ui.download != null,
-            onDownload = {
-                PhotosController.download(context, listOf(item), settings.downloadMode)
+            onDownload = { mode ->
+                PhotosController.download(context, listOf(item), mode)
                 inspecting = null
             },
             onSelect = {
@@ -407,18 +408,13 @@ private fun CameraPhotoDialog(
     thumbPath: String?,
     downloadMode: String,
     busy: Boolean,
-    onDownload: () -> Unit,
+    onDownload: (String) -> Unit,
     onSelect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val bmp by loadBitmapState(thumbPath)
     val whenText = remember(item.epochSeconds) {
         if (item.epochSeconds > 0) Instant.ofEpochSecond(item.epochSeconds).atZone(ZoneId.systemDefault()).format(DATE_FMT) else "Unknown date"
-    }
-    val actionLabel = when {
-        item.kind == MediaKind.Raw && downloadMode == "jpeg" -> "Download as JPEG"
-        item.kind == MediaKind.Raw && downloadMode == "both" -> "Download JPEG + CR3"
-        else -> "Download (${item.kind.badge})"
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -434,10 +430,24 @@ private fun CameraPhotoDialog(
                     )
                 }
                 Text("${item.kind.badge} · ${formatSize(item.sizeBytes)} · $whenText", style = MaterialTheme.typography.bodyMedium)
+                if (item.kind == MediaKind.Raw) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { onDownload("jpeg") }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                            Text("JPEG")
+                        }
+                        FilledTonalButton(onClick = { onDownload("raw") }, enabled = !busy, modifier = Modifier.weight(1f)) {
+                            Text("RAW (.CR3)")
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
-            Button(onClick = onDownload, enabled = !busy) { Text(actionLabel) }
+            if (item.kind == MediaKind.Raw) {
+                Button(onClick = { onDownload("both") }, enabled = !busy) { Text("JPEG + RAW") }
+            } else {
+                Button(onClick = { onDownload(downloadMode) }, enabled = !busy) { Text("Download (${item.kind.badge})") }
+            }
         },
         dismissButton = {
             Row {

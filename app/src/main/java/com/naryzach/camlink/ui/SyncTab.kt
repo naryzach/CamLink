@@ -31,6 +31,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.data.PhotoStore
+import com.naryzach.camlink.sync.AutoBackupController
 import com.naryzach.camlink.sync.SftpAuthMode
 import com.naryzach.camlink.sync.SftpConfig
 import com.naryzach.camlink.sync.SyncController
@@ -49,10 +50,11 @@ fun SyncTab() {
     val savedConfig by SyncPrefs.config.collectAsStateWithLifecycle()
     val meta by SyncPrefs.meta.collectAsStateWithLifecycle()
     val ui by SyncController.ui.collectAsStateWithLifecycle()
+    val autoUi by AutoBackupController.ui.collectAsStateWithLifecycle()
     val photos by PhotoStore.items.collectAsStateWithLifecycle()
 
     val backedUpCount = remember(photos) { photos.count { it.isBackedUp } }
-    val pendingCount = photos.size - backedUpCount
+    val pendingCount = remember(photos) { photos.count { !it.isBackedUp && it.hasLocalSource } }
 
     var host by remember { mutableStateOf(savedConfig.host) }
     var portText by remember { mutableStateOf(savedConfig.port.toString()) }
@@ -82,12 +84,49 @@ fun SyncTab() {
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Sync", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
 
+        // Full-quality camera auto-backup card
+        Section("Full-quality camera backup") {
+            SwitchRow(
+                "Auto-backup every shot while shooting",
+                "Pulls every untouched original (RAW/JPEG/video) from the camera as you shoot and backs it up to your SFTP server automatically. Temporary staging files are deleted once verified on your server.",
+                savedConfig.autoBackupWhileShooting,
+            ) { on ->
+                SyncPrefs.save(context, draftConfig().copy(autoBackupWhileShooting = on))
+                AutoBackupController.setLiveAutoBackup(context, on)
+            }
+            if (autoUi.pulling) {
+                Text(autoUi.statusMessage, style = MaterialTheme.typography.bodyMedium)
+                val pullProg = if (autoUi.bytesTotal > 0) (autoUi.bytesDone.toFloat() / autoUi.bytesTotal).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(progress = { pullProg }, modifier = Modifier.fillMaxWidth())
+                OutlinedButton(onClick = { AutoBackupController.cancelCardBackup() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Stop card backup")
+                }
+            } else {
+                if (autoUi.statusMessage.isNotEmpty()) {
+                    Text(autoUi.statusMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        SyncPrefs.save(context, draftConfig())
+                        AutoBackupController.backupEntireCard(context)
+                    },
+                    enabled = draftConfig().isConfigured && !ui.testing,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Back up entire card now (full quality)")
+                }
+            }
+        }
+
         // Backup status card
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (photos.isEmpty()) "No downloaded photos yet"
-                    else "$backedUpCount of ${photos.size} photos backed up" + if (pendingCount > 0) " ($pendingCount pending)" else "",
+                    when {
+                        backedUpCount == 0 && pendingCount == 0 -> "No files backed up or queued yet"
+                        pendingCount == 0 -> "$backedUpCount ${if (backedUpCount == 1) "file" else "files"} safely backed up"
+                        else -> "$backedUpCount backed up · $pendingCount queued for upload"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                 )
                 if (meta.lastSyncEpochSec > 0) {
@@ -113,7 +152,7 @@ fun SyncTab() {
                     enabled = !ui.running && !ui.testing && draftConfig().isConfigured && pendingCount > 0,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(if (pendingCount > 0) "Sync $pendingCount photo(s) now" else "Everything backed up")
+                    Text(if (pendingCount > 0) "Upload $pendingCount queued file(s) now" else "Everything backed up")
                 }
             }
         }

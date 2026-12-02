@@ -111,6 +111,21 @@ class EosTest {
     }
 
     @Test
+    fun `parses real R6 Mark II 0xC1A9 ObjectAddedNew event`() {
+        // Real 52-byte 0xC1A9 record captured from EOS R6 Mark II shoot.pcapng
+        val raw = Hex.decode(
+            "34000000a9c10000e1b7083008b100000000000092f8010100000000e0b708300000000000000000000000000000000006000000" +
+                "0800000000000000",
+        )
+        val events = EosEvents.parse(raw)
+        assertEquals(1, events.size)
+        val added = events[0] as EosEvent.ObjectAdded
+        assertEquals(0x3008B7E1, added.handle)
+        assertEquals(0xB108, added.format)
+        assertEquals(16_906_386L, added.sizeBytes)
+    }
+
+    @Test
     fun `parses canon X_targetId uuid in little-endian guid field order`() {
         val xml = """<root><ns:X_targetId xmlns:ns="urn:schemas-canon-com:schema-upnp">uuid:B663FE5A-1772-0444-9844-4615D7CF4C02</ns:X_targetId></root>"""
         val guid = com.naryzach.camlink.eos.EosConnector.parseTargetGuid(xml)!!

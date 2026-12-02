@@ -100,9 +100,13 @@ object EosConnector {
             runCatching { DatagramSocket(InetSocketAddress(address, 0)).also { it.soTimeout = 150 } }.getOrNull()
         }
         try {
-            val request = ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:3\r\nST:$SERVICE\r\n\r\n").toByteArray()
+            val requests = listOf(SMARTPHONE_SERVICE, SERVICE).map { svc ->
+                ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:2\r\nST:$svc\r\n\r\n").toByteArray()
+            }
             val group = InetAddress.getByName("239.255.255.250")
-            sockets.forEach { socket -> repeat(2) { runCatching { socket.send(DatagramPacket(request, request.size, group, 1900)) } } }
+            sockets.forEach { socket ->
+                requests.forEach { req -> runCatching { socket.send(DatagramPacket(req, req.size, group, 1900)) } }
+            }
             val end = System.currentTimeMillis() + timeoutMs
             val buffer = ByteArray(2048)
             while (System.currentTimeMillis() < end) {
@@ -159,8 +163,9 @@ object EosConnector {
     }
 
     /**
-     * Connects to a camera on an already-joined [network] (from BLE Wi-Fi handoff): sends smartphone SSDP discovery,
-     * reads /upnp/CameraDevDesc.xml (decoding X_targetId when paired), then opens the PTP/IP + EOS session.
+     * Connects to a camera on an already-joined [network] (from BLE Wi-Fi handoff or direct Wi-Fi join):
+     * sends smartphone SSDP discovery bound to [network], reads /upnp/CameraDevDesc.xml (decoding X_targetId when paired),
+     * then opens the PTP/IP + EOS session with minimal wait and one fast retry if the camera's PTP listener is still waking.
      */
     fun connectOverNetwork(
         context: Context,
@@ -172,15 +177,17 @@ object EosConnector {
         log: (String) -> Unit = {},
     ): Result {
         val factory = network.socketFactory
-        // Send smartphone SSDP M-SEARCH so the camera knows the phone has arrived on its AP
+        val t0 = System.currentTimeMillis()
+        // Send smartphone SSDP M-SEARCH bound directly to the camera's Wi-Fi network so it returns in ~20ms on reply
         runCatching {
             val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
             val lock = runCatching { wifi?.createMulticastLock("camlink-ssdp")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
             try {
-                val req = ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:3\r\nST:$SMARTPHONE_SERVICE\r\n\r\n").toByteArray()
+                val req = ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:2\r\nST:$SMARTPHONE_SERVICE\r\n\r\n").toByteArray()
                 val group = InetAddress.getByName("239.255.255.250")
                 DatagramSocket().use { sock ->
-                    sock.soTimeout = 1_200
+                    runCatching { network.bindSocket(sock) }
+                    sock.soTimeout = 350
                     repeat(2) { sock.send(DatagramPacket(req, req.size, group, 1900)) }
                     val buf = ByteArray(2048)
                     val pkt = DatagramPacket(buf, buf.size)
@@ -192,51 +199,91 @@ object EosConnector {
         }
         val desc = fetchDescription(host, factory, log)
         val guid = desc?.let(::parseTargetGuid) ?: fallbackGuid
-        Thread.sleep(1_500)
-        val client = PtpIpClient(factory, host, log = log)
-        return try {
-            when (val hello = client.connect(guid, friendlyName, answerTimeoutMs = answerTimeoutMs)) {
-                is PtpIpClient.Connected.Refused -> {
-                    client.close()
-                    Result.Failed("The camera refused the Wi-Fi connection (reason ${hello.reason}).")
-                }
-                is PtpIpClient.Connected.Yes -> {
-                    val camera = EosCamera(client, log)
-                    camera.open()
-                    Result.Connected(camera)
-                }
-            }
-        } catch (e: Exception) {
-            client.close()
-            Result.Failed("Could not talk to the camera at $host: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+        // Brief pause for the camera's PTP/IP listener to arm after the description GET
+        Thread.sleep(250)
+        return openPtpWithRetry(factory, host, guid, friendlyName, answerTimeoutMs, log).also {
+            log("PTP/IP setup took ${System.currentTimeMillis() - t0} ms")
         }
     }
 
-    /** One go at the whole introduction. Blocks for up to [answerTimeoutMs] waiting for the camera's answer; the caller retries. */
-    fun connect(context: Context, hint: String, guid: ByteArray, name: String, answerTimeoutMs: Int = 15_000, log: (String) -> Unit = {}): Result {
-        val host = discover(context, hint, timeoutMs = 3_000, log = log)
-            ?: return Result.Failed(
-                "No camera found. On the camera, choose its Wi-Fi \"connect to a computer (EOS Utility)\" screen, then join the network it shows in Android's Wi-Fi settings " +
-                    "(keep it connected even though it has no internet), and tap Try again.",
-            )
-        describe(host, log)
-        Thread.sleep(2_000)
-        val client = PtpIpClient(SocketFactory.getDefault(), host, log = log)
-        return try {
-            when (val hello = client.connect(guid, name, answerTimeoutMs = answerTimeoutMs)) {
-                is PtpIpClient.Connected.Refused -> {
-                    client.close()
-                    Result.Failed("The camera refused the connection (reason ${hello.reason}).")
+    /**
+     * Finds a SocketFactory for an active internet-capable network (cellular, home Wi-Fi, or VPN),
+     * allowing SFTP backup uploads to proceed even while CamLink is also bound to the camera's no-internet SoftAP.
+     */
+    @Suppress("DEPRECATION")
+    fun findInternetSocketFactory(context: Context, wifiOnly: Boolean = false): SocketFactory? {
+        val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        val candidates = cm.allNetworks.mapNotNull { net ->
+            val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) return@mapNotNull null
+            if (wifiOnly && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) return@mapNotNull null
+            net to caps
+        }
+        // Prefer VPN (e.g. Tailscale) > unmetered Wi-Fi > cellular
+        val chosen = candidates.firstOrNull { it.second.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
+            ?: candidates.firstOrNull { it.second.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
+            ?: candidates.firstOrNull()
+        return chosen?.first?.socketFactory
+    }
+
+    private fun openPtpWithRetry(
+        factory: SocketFactory,
+        host: String,
+        guid: ByteArray,
+        friendlyName: String,
+        answerTimeoutMs: Int,
+        log: (String) -> Unit,
+    ): Result {
+        var lastErr: Exception? = null
+        for (attempt in 1..2) {
+            val client = PtpIpClient(factory, host, log = log)
+            try {
+                when (val hello = client.connect(guid, friendlyName, answerTimeoutMs = answerTimeoutMs)) {
+                    is PtpIpClient.Connected.Refused -> {
+                        client.close()
+                        return Result.Failed("The camera refused the Wi-Fi connection (reason ${hello.reason}).")
+                    }
+                    is PtpIpClient.Connected.Yes -> {
+                        val camera = EosCamera(client, log)
+                        camera.open()
+                        return Result.Connected(camera)
+                    }
                 }
-                is PtpIpClient.Connected.Yes -> {
-                    val camera = EosCamera(client, log)
-                    camera.open()
-                    Result.Connected(camera)
+            } catch (e: Exception) {
+                client.close()
+                lastErr = e
+                val retryable = e is java.net.ConnectException || e is java.io.EOFException
+                if (attempt == 1 && retryable) {
+                    log("camera PTP/IP waking up (${e.javaClass.simpleName}); retrying in 600 ms")
+                    Thread.sleep(600)
+                } else {
+                    break
                 }
             }
-        } catch (e: Exception) {
-            client.close()
-            Result.Failed("Could not talk to the camera at $host: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
         }
+        return Result.Failed("Could not talk to the camera at $host: ${lastErr?.javaClass?.simpleName ?: ""} ${lastErr?.message ?: ""}".trim())
+    }
+
+    /** Direct Wi-Fi connection without BLE (supports both "Connect to smartphone" and "EOS Utility" modes). */
+    fun connect(
+        context: Context,
+        hint: String,
+        guid: ByteArray,
+        name: String = android.os.Build.MODEL.ifBlank { "CamLink" },
+        answerTimeoutMs: Int = 15_000,
+        log: (String) -> Unit = {},
+    ): Result {
+        val host = discover(context, hint, timeoutMs = 2_500, log = log)
+            ?: return Result.Failed(
+                "No camera found. Either pair over Bluetooth for automatic Wi-Fi, or on the camera open " +
+                    "\"Connect to smartphone\" / \"EOS Utility\" and enter the camera's Wi-Fi name and password in CamLink.",
+            )
+        val desc = fetchDescription(host, SocketFactory.getDefault(), log)
+        val effectiveGuid = desc?.let(::parseTargetGuid) ?: guid
+        Thread.sleep(300)
+        return openPtpWithRetry(SocketFactory.getDefault(), host, effectiveGuid, name, answerTimeoutMs, log)
     }
 }

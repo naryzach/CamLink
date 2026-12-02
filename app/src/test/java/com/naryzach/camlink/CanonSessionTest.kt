@@ -33,6 +33,8 @@ private class FakeCamera(
     private val failWritesTo: UUID? = null,
     /** Answers "0a" the way the R6 Mark II did on 2026-12-01. */
     private val answersWifiRequest: Boolean = true,
+    /** Camera Connect answers pairing on CHR_NAME (01+name); older furble fake answered on STEP_ASK_USER (05 02). */
+    private val answerOnNameWrite: Boolean = false,
 ) : GattTransport {
     val reads = mutableMapOf<UUID, ByteArray>(
         CanonProtocol.CHR_PAIRING_STATE to Hex.decode("01"),
@@ -66,7 +68,10 @@ private class FakeCamera(
             flow.emit(Incoming(CanonProtocol.CHR_WIFI_COMMAND, Hex.decode("7f1010040201a8c00206ffeeddccbbaa30013c")))
         }
         val first = value.firstOrNull()?.toInt() ?: return true
-        if (characteristic == CanonProtocol.CHR_IDENTITY && first == CanonProtocol.STEP_ASK_USER) {
+        if (answerOnNameWrite && characteristic == CanonProtocol.CHR_NAME && first == CanonProtocol.STEP_NAME) {
+            answer?.let { flow.emit(Incoming(CanonProtocol.CHR_NAME, byteArrayOf(it.toByte()))) }
+        }
+        if (!answerOnNameWrite && characteristic == CanonProtocol.CHR_IDENTITY && first == CanonProtocol.STEP_ASK_USER) {
             answer?.let { flow.emit(Incoming(CanonProtocol.CHR_NAME, byteArrayOf(it.toByte()))) }
         }
         if (characteristic == CanonProtocol.CHR_IDENTITY && value.size == 1 && first == 0x01 && asksForLocation) {
@@ -130,12 +135,26 @@ class CanonSessionTest {
     }
 
     @Test
-    fun `the reconnect path is only used for a camera that already knows the phone`() = runTest {
-        val camera = FakeCamera()
+    fun `first pairing with initPath follows Camera Connect order and provisions Wi-Fi before success`() = runTest {
+        val camera = FakeCamera(answerOnNameWrite = true)
         val session = session(camera, alreadyPaired = false, initPath = true)
         backgroundScope.launch { session.run() }
         runCurrent()
-        assertTrue(camera.writes.any { it.hex == "0502" })
+
+        val name = identity.name.toByteArray()
+        val expected = listOf(
+            CanonProtocol.CHR_NAME to "01" + Hex.encode(name),
+            CanonProtocol.CHR_IDENTITY to "03" + Hex.encode(id),
+            CanonProtocol.CHR_IDENTITY to "04" + Hex.encode(name),
+            CanonProtocol.CHR_IDENTITY to "0502",
+            CanonProtocol.CHR_WIFI_COMMAND to "0a",
+            CanonProtocol.CHR_IDENTITY to "01",
+            CanonProtocol.CHR_GEO to "01",
+        )
+        assertEquals(expected, camera.writes.map { it.characteristic to it.hex })
+        assertTrue(camera.subscribed.containsAll(listOf(CanonProtocol.CHR_NAME, CanonProtocol.CHR_WIFI_STATUS, CanonProtocol.CHR_WIFI_COMMAND, CanonProtocol.CHR_GEO_STATUS)))
+        assertTrue(session.locationOn.value)
+        assertEquals("192.168.1.2", session.wifi.lastAccessPoint?.ip)
     }
 
     @Test

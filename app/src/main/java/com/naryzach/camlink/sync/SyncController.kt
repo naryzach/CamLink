@@ -11,6 +11,8 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.naryzach.camlink.data.PhotoStore
+import com.naryzach.camlink.eos.CameraWifiHub
+import com.naryzach.camlink.eos.EosConnector
 import com.naryzach.camlink.link.LinkBus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +23,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.TimeUnit
 
 data class SyncUiState(
@@ -35,7 +39,7 @@ data class SyncUiState(
     val isError: Boolean = false,
 )
 
-/** Runs SFTP connection tests, on-demand uploads, and WorkManager background auto-sync. */
+/** Runs SFTP connection tests, on-demand uploads, live dual-network uploads, and WorkManager background auto-sync. */
 object SyncController {
     private const val WORK_NAME = "camlink_photo_sync"
 
@@ -50,7 +54,8 @@ object SyncController {
         val app = context.applicationContext
         _ui.update { it.copy(testing = true, statusMessage = "Connecting to ${config.host}:${config.port}…", isError = false) }
         scope.launch {
-            val res = SftpClient.testConnection(config)
+            val sf = internetFactoryIfCameraBound(app, wifiOnly = false)
+            val res = SftpClient.testConnection(config, socketFactory = sf)
             when (res) {
                 is SftpClient.TestResult.Ok -> {
                     SyncPrefs.save(app, config.copy(hostFingerprint = res.fingerprint, remoteDir = res.remoteDir))
@@ -69,14 +74,35 @@ object SyncController {
     fun syncNow(context: Context) {
         if (_ui.value.running) return
         val app = context.applicationContext
-        job = scope.launch { runSyncPass(app) }
+        job = scope.launch { runSyncPass(app, forceCellular = true) }
     }
 
-    fun scheduleAutoSync(context: Context) {
+    /**
+     * Tries to upload pending items immediately over an active internet/VPN network (e.g. cellular/Tailscale while
+     * shooting on camera Wi-Fi), and always schedules WorkManager fallback if offline or wifiOnly waits for home Wi-Fi.
+     */
+    fun tryImmediateUpload(context: Context) {
         val app = context.applicationContext
         SyncPrefs.init(app)
         val cfg = SyncPrefs.current
-        if (!cfg.autoSync || !cfg.isConfigured) return
+        if (!cfg.isConfigured) return
+        val sf = EosConnector.findInternetSocketFactory(app, wifiOnly = cfg.wifiOnly)
+        if (sf != null && !_ui.value.running) {
+            job = scope.launch {
+                val ok = runSyncPass(app, forceCellular = !cfg.wifiOnly)
+                if (!ok) scheduleAutoSync(app, force = true)
+            }
+        } else {
+            scheduleAutoSync(app, force = true)
+        }
+    }
+
+    fun scheduleAutoSync(context: Context, force: Boolean = false) {
+        val app = context.applicationContext
+        SyncPrefs.init(app)
+        val cfg = SyncPrefs.current
+        if (!cfg.isConfigured) return
+        if (!force && !cfg.autoSync && !cfg.autoBackupWhileShooting) return
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (cfg.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .build()
@@ -85,11 +111,17 @@ object SyncController {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
         WorkManager.getInstance(app).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, req)
-        LinkBus.log("sync: scheduled background SFTP backup")
+        LinkBus.log("sync: scheduled background SFTP backup (wifiOnly=${cfg.wifiOnly})")
     }
 
-    /** Uploads all un-backed-up photos from [PhotoStore]. Returns true if everything succeeded or nothing was pending. */
-    fun runSyncPass(context: Context): Boolean {
+    private fun internetFactoryIfCameraBound(context: Context, wifiOnly: Boolean): javax.net.SocketFactory? {
+        val cameraActive = CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connected ||
+            CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connecting
+        return if (cameraActive) EosConnector.findInternetSocketFactory(context, wifiOnly = wifiOnly) else null
+    }
+
+    /** Uploads all un-backed-up photos (both gallery downloads and staged full-quality originals). */
+    fun runSyncPass(context: Context, forceCellular: Boolean = false): Boolean {
         val app = context.applicationContext
         SyncPrefs.init(app)
         PhotoStore.init(app)
@@ -98,13 +130,23 @@ object SyncController {
             _ui.update { it.copy(running = false, statusMessage = "Configure your SFTP server first.", isError = true) }
             return false
         }
-        val pending = PhotoStore.items.value.filter { !it.isBackedUp }
+        val pending = PhotoStore.items.value.filter { !it.isBackedUp && it.hasLocalSource }
         if (pending.isEmpty()) {
-            val msg = "All downloaded photos are already backed up."
+            val msg = "All photos are already backed up."
             SyncPrefs.recordSyncResult(app, msg)
             _ui.update { it.copy(running = false, statusMessage = msg, isError = false) }
             return true
         }
+
+        val cameraActive = CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connected
+        val socketFactory = if (cameraActive) {
+            EosConnector.findInternetSocketFactory(app, wifiOnly = !forceCellular && cfg.wifiOnly)
+                ?: run {
+                    val msg = "Queued ${pending.size} photo(s) — will upload once back on ${if (cfg.wifiOnly) "Wi-Fi" else "internet"}."
+                    _ui.update { it.copy(running = false, statusMessage = msg, isError = false) }
+                    return false
+                }
+        } else null
 
         _ui.value = SyncUiState(running = true, totalCount = pending.size, statusMessage = "Backing up ${pending.size} photo(s)…")
         var uploaded = 0
@@ -122,7 +164,7 @@ object SyncController {
                     statusMessage = "Uploading ${photo.filename} (${idx + 1}/${pending.size})…",
                 )
             }
-            val stream = runCatching { app.contentResolver.openInputStream(Uri.parse(photo.contentUri)) }.getOrNull()
+            val stream = openSourceStream(app, photo)
             if (stream == null) {
                 failed++
                 lastError = "Local file missing for ${photo.filename}"
@@ -130,7 +172,7 @@ object SyncController {
                 return@forEachIndexed
             }
             val result = stream.use { input ->
-                SftpClient.uploadStream(activeConfig, photo.filename, input, photo.sizeBytes) { done, total ->
+                SftpClient.uploadStream(activeConfig, photo.filename, input, photo.sizeBytes, socketFactory = socketFactory) { done, total ->
                     _ui.update { it.copy(bytesDone = done, bytesTotal = total) }
                 }
             }
@@ -153,7 +195,7 @@ object SyncController {
         }
 
         val summary = when {
-            failed == 0 -> "Backed up $uploaded ${if (uploaded == 1) "photo" else "photos"} to ${activeConfig.host}"
+            failed == 0 -> "Backed up $uploaded ${if (uploaded == 1) "file" else "files"} to ${activeConfig.host}"
             uploaded == 0 -> "Backup failed: $lastError"
             else -> "Backed up $uploaded, failed $failed ($lastError)"
         }
@@ -166,6 +208,17 @@ object SyncController {
             isError = failed > 0,
         )
         return failed == 0
+    }
+
+    private fun openSourceStream(context: Context, photo: com.naryzach.camlink.data.SavedPhoto): java.io.InputStream? {
+        if (photo.stagedPath.isNotEmpty()) {
+            val f = File(photo.stagedPath)
+            if (f.isFile) return runCatching { FileInputStream(f) }.getOrNull()
+        }
+        if (photo.contentUri.isNotEmpty()) {
+            return runCatching { context.contentResolver.openInputStream(Uri.parse(photo.contentUri)) }.getOrNull()
+        }
+        return null
     }
 }
 

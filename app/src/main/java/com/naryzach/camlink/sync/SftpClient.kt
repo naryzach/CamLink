@@ -7,9 +7,12 @@ import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.SftpProgressMonitor
 import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.Properties
+import javax.net.SocketFactory
 
 enum class SftpAuthMode { Password, PrivateKey }
 
@@ -26,6 +29,8 @@ data class SftpConfig(
     val hostFingerprint: String = "",
     val autoSync: Boolean = false,
     val wifiOnly: Boolean = true,
+    /** When enabled, pulls every photo in untouched full quality as you shoot and backs it up via SFTP. */
+    val autoBackupWhileShooting: Boolean = false,
 ) {
     val isConfigured: Boolean
         get() = host.isNotBlank() && username.isNotBlank() && port in 1..65535 &&
@@ -49,10 +54,10 @@ object SftpClient {
         data class Failed(val reason: String) : UploadResult
     }
 
-    fun testConnection(config: SftpConfig): TestResult {
+    fun testConnection(config: SftpConfig, socketFactory: SocketFactory? = null): TestResult {
         if (!config.isConfigured) return TestResult.Failed("Fill in host, username, and password or SSH key first.")
         return try {
-            withSftp(config) { sftp, fingerprint ->
+            withSftp(config, socketFactory) { sftp, fingerprint ->
                 val dir = normalizeRemoteDir(config.remoteDir)
                 ensureDir(sftp, dir)
                 val entries = sftp.ls(dir)
@@ -72,12 +77,13 @@ object SftpClient {
         filename: String,
         input: InputStream,
         sizeBytes: Long,
+        socketFactory: SocketFactory? = null,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): UploadResult {
         if (!config.isConfigured) return UploadResult.Failed("SFTP server is not configured.")
         val safeName = filename.replace("/", "_").replace("\\", "_")
         return try {
-            withSftp(config) { sftp, fingerprint ->
+            withSftp(config, socketFactory) { sftp, fingerprint ->
                 val dir = normalizeRemoteDir(config.remoteDir)
                 ensureDir(sftp, dir)
                 val finalPath = if (dir == "/") "/$safeName" else "$dir/$safeName"
@@ -103,7 +109,7 @@ object SftpClient {
         }
     }
 
-    private fun <T> withSftp(config: SftpConfig, block: (ChannelSftp, String) -> T): T {
+    private fun <T> withSftp(config: SftpConfig, socketFactory: SocketFactory?, block: (ChannelSftp, String) -> T): T {
         val jsch = JSch()
         if (config.authMode == SftpAuthMode.PrivateKey) {
             val keyBytes = config.privateKeyPem.trim().toByteArray(Charsets.UTF_8)
@@ -111,6 +117,15 @@ object SftpClient {
             jsch.addIdentity("camlink-key", keyBytes, null, passBytes)
         }
         val session: Session = jsch.getSession(config.username.trim(), config.host.trim(), config.port)
+        if (socketFactory != null) {
+            session.setSocketFactory(
+                object : com.jcraft.jsch.SocketFactory {
+                    override fun createSocket(host: String, port: Int): Socket = socketFactory.createSocket(host, port)
+                    override fun getInputStream(socket: Socket): InputStream = socket.getInputStream()
+                    override fun getOutputStream(socket: Socket): OutputStream = socket.getOutputStream()
+                },
+            )
+        }
         if (config.authMode == SftpAuthMode.Password) {
             session.setPassword(config.password)
         }

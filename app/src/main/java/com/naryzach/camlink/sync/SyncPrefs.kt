@@ -67,6 +67,7 @@ object SyncPrefs {
             putString("host_fp", config.hostFingerprint.trim())
             putBoolean("auto_sync", config.autoSync)
             putBoolean("wifi_only", config.wifiOnly)
+            putBoolean("auto_backup_shooting", config.autoBackupWhileShooting)
         }.apply()
         _config.value = config
     }
@@ -98,6 +99,7 @@ object SyncPrefs {
         hostFingerprint = prefs.getString("host_fp", "") ?: "",
         autoSync = prefs.getBoolean("auto_sync", false),
         wifiOnly = prefs.getBoolean("wifi_only", true),
+        autoBackupWhileShooting = prefs.getBoolean("auto_backup_shooting", false),
     )
 
     private fun secretKey(): SecretKey {

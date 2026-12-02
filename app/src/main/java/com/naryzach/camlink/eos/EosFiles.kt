@@ -57,6 +57,7 @@ data class CameraMediaItem(
 /** Parsers for Canon EOS PTP storage and bulk object-listing datasets, verified against an EOS R6 Mark II. */
 object EosFiles {
     const val OP_GET_STORAGE_IDS = 0x1004
+    const val OP_GET_OBJECT_INFO = 0x1008
     const val OP_GET_THUMB = 0x100A
     const val OP_EOS_GET_STORAGE_INFO = 0x9102
     const val OP_EOS_GET_THUMB_EX = 0x910A
@@ -147,5 +148,58 @@ object EosFiles {
             offset += recSize
         }
         return out
+    }
+
+    /**
+     * Parses standard PTP GetObjectInfo (0x1008) dataset for a single handle:
+     * +0 storageId(u32), +4 format(u16), +8 compressedSize(u32), +38 parentHandle(u32), +52 filename(PTP UTF-16LE string), captureDate(PTP string).
+     */
+    fun parseObjectInfo(handle: Int, data: ByteArray, fallbackSizeBytes: Long = 0L): CameraMediaItem? {
+        if (data.size < 53) return null
+        val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+        val storageId = b.getInt(0)
+        val format = b.getShort(4).toInt() and 0xFFFF
+        val size32 = b.getInt(8).toLong() and 0xFFFF_FFFFL
+        val parentHandle = b.getInt(38)
+        b.position(52)
+        val filename = readPtpString(b).trim()
+        if (filename.isEmpty()) return null
+        val captureDate = readPtpString(b).trim()
+        val epoch = parsePtpDate(captureDate) ?: (System.currentTimeMillis() / 1000L)
+        val finalSize = if (fallbackSizeBytes > 0L) fallbackSizeBytes else size32
+        return CameraMediaItem(
+            handle = handle,
+            storageId = storageId,
+            format = format,
+            sizeBytes = finalSize,
+            parentHandle = parentHandle,
+            filename = filename,
+            epochSeconds = epoch,
+        )
+    }
+
+    private fun readPtpString(b: ByteBuffer): String {
+        if (b.remaining() < 1) return ""
+        val chars = b.get().toInt() and 0xFF
+        if (chars == 0 || b.remaining() < chars * 2) return ""
+        val raw = ByteArray(chars * 2)
+        b.get(raw)
+        return String(raw, Charsets.UTF_16LE).trimEnd('\u0000')
+    }
+
+    /** Parses PTP ISO-8601 basic timestamp like "20261201T204512" into epoch seconds. */
+    private fun parsePtpDate(text: String): Long? {
+        if (text.length < 15) return null
+        return runCatching {
+            val y = text.substring(0, 4).toInt()
+            val m = text.substring(4, 6).toInt()
+            val d = text.substring(6, 8).toInt()
+            val hh = text.substring(9, 11).toInt()
+            val mm = text.substring(11, 13).toInt()
+            val ss = text.substring(13, 15).toInt()
+            java.time.LocalDateTime.of(y, m, d, hh, mm, ss)
+                .atZone(java.time.ZoneId.systemDefault())
+                .toEpochSecond()
+        }.getOrNull()
     }
 }

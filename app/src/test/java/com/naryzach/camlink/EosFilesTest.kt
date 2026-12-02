@@ -84,4 +84,26 @@ class EosFilesTest {
         assertEquals(MediaKind.Jpeg, items[1].kind)
         assertEquals(4_200_000L, items[1].sizeBytes)
     }
+
+    @Test
+    fun `parses standard PTP GetObjectInfo 0x1008 dataset`() {
+        val nameUtf16 = "L59A4261.CR3\u0000".toByteArray(Charsets.UTF_16LE)
+        val dateUtf16 = "20261201T210530\u0000".toByteArray(Charsets.UTF_16LE)
+        val buf = ByteBuffer.allocate(52 + 1 + nameUtf16.size + 1 + dateUtf16.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(0, 0x10001)
+        buf.putShort(4, 0xB108.toShort())
+        buf.putInt(8, 16_906_386)
+        buf.putInt(38, 0x51900000)
+        buf.position(52)
+        buf.put((nameUtf16.size / 2).toByte()).put(nameUtf16)
+        buf.put((dateUtf16.size / 2).toByte()).put(dateUtf16)
+
+        val item = EosFiles.parseObjectInfo(0x3008B7E1, buf.array(), fallbackSizeBytes = 16_906_386L)!!
+        assertEquals(0x3008B7E1, item.handle)
+        assertEquals(0x10001, item.storageId)
+        assertEquals("L59A4261.CR3", item.filename)
+        assertEquals(MediaKind.Raw, item.kind)
+        assertEquals(16_906_386L, item.sizeBytes)
+        assertTrue(item.epochSeconds > 1_700_000_000L)
+    }
 }

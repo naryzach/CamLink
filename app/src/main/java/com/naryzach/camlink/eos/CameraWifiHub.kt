@@ -1,0 +1,424 @@
+package com.naryzach.camlink.eos
+
+import android.content.Context
+import android.graphics.BitmapFactory
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.data.Hex
+import com.naryzach.camlink.link.CameraNetwork
+import com.naryzach.camlink.link.CameraWifi
+import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.link.Phase
+import com.naryzach.camlink.link.WifiHandoffResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.security.SecureRandom
+import java.util.Collections
+import java.util.concurrent.ConcurrentLinkedQueue
+
+/**
+ * Single shared coordinator for the camera's Wi-Fi + PTP/IP session.
+ *
+ * Canon EOS cameras allow only ONE PTP/IP session at a time. Sharing this session across
+ * Live View, Photos, and Auto-Backup eliminates session collisions (the Live View hang),
+ * makes switching between Live View and Photos instant (0 ms), and lets new shots taken
+ * on the camera trigger immediate full-quality auto-backup.
+ */
+object CameraWifiHub {
+    enum class Consumer { LiveView, Photos, AutoBackup }
+    enum class PhaseState { Idle, Connecting, Connected, Failed }
+
+    data class State(
+        val phase: PhaseState = PhaseState.Idle,
+        val message: String = "",
+        val model: String = "",
+        val liveViewOn: Boolean = false,
+        val frame: ImageBitmap? = null,
+        val props: Map<Int, Int> = emptyMap(),
+        val available: Map<Int, List<Int>> = emptyMap(),
+        val shots: Int = 0,
+        val activeConsumers: Set<Consumer> = emptySet(),
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val consumers = Collections.synchronizedSet(mutableSetOf<Consumer>())
+    private var sessionJob: Job? = null
+    private var appContext: Context? = null
+    private var usedBleHandoff = false
+    private var directNetwork: CameraNetwork? = null
+
+    @Volatile
+    private var liveViewWanted = false
+
+    private val commands = ConcurrentLinkedQueue<(EosCamera) -> Unit>()
+    private val lowPriority = ConcurrentLinkedQueue<(EosCamera) -> Unit>()
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    private val _newPhotos = MutableSharedFlow<CameraMediaItem>(extraBufferCapacity = 32)
+    /** Emits every photo/video newly written to the camera's card while connected. */
+    val newPhotos: SharedFlow<CameraMediaItem> = _newPhotos.asSharedFlow()
+
+    private fun log(line: String) = LinkBus.log("camwifi: $line")
+
+    /**
+     * Ensures the shared Wi-Fi + PTP/IP session is active for [consumer].
+     * If already connected, returns immediately with zero reconnect delay.
+     */
+    @Synchronized
+    fun acquire(context: Context, consumer: Consumer, autoStartLiveView: Boolean = false) {
+        val app = context.applicationContext
+        appContext = app
+        consumers.add(consumer)
+        if (autoStartLiveView) liveViewWanted = true
+        _state.update { it.copy(activeConsumers = consumers.toSet()) }
+
+        val cur = _state.value.phase
+        if (sessionJob?.isActive == true && (cur == PhaseState.Connected || cur == PhaseState.Connecting)) {
+            if (autoStartLiveView && cur == PhaseState.Connected) {
+                enqueue { cam ->
+                    if (!cam.liveViewOn) {
+                        cam.startLiveView()
+                        _state.update { it.copy(liveViewOn = cam.liveViewOn) }
+                    }
+                }
+            }
+            return
+        }
+        startSession(app)
+    }
+
+    /**
+     * Releases [consumer]. Turns off Live View if [consumer] was LiveView, and tears down
+     * the camera Wi-Fi link once no consumers remain.
+     */
+    @Synchronized
+    fun release(consumer: Consumer) {
+        consumers.remove(consumer)
+        if (consumer == Consumer.LiveView) {
+            liveViewWanted = false
+            enqueue { cam ->
+                if (cam.liveViewOn) {
+                    cam.stopLiveView()
+                    _state.update { it.copy(liveViewOn = false, frame = null) }
+                }
+            }
+        }
+        _state.update { it.copy(activeConsumers = consumers.toSet()) }
+        if (consumers.isEmpty()) {
+            teardownLocked()
+        }
+    }
+
+    /** Forces a reconnect (e.g. when the user taps "Try again" or after changing Wi-Fi settings). */
+    @Synchronized
+    fun retry(context: Context, consumer: Consumer, autoStartLiveView: Boolean = false) {
+        val app = context.applicationContext
+        appContext = app
+        consumers.add(consumer)
+        if (autoStartLiveView) liveViewWanted = true
+        teardownLocked(keepConsumers = true)
+        startSession(app)
+    }
+
+    /** Tears down the entire session regardless of active consumers. */
+    @Synchronized
+    fun disconnectAll() {
+        consumers.clear()
+        liveViewWanted = false
+        teardownLocked()
+    }
+
+    fun setLiveView(on: Boolean) {
+        liveViewWanted = on
+        enqueue { cam ->
+            if (on) cam.startLiveView() else cam.stopLiveView()
+            _state.update { it.copy(liveViewOn = cam.liveViewOn, frame = if (cam.liveViewOn) it.frame else null) }
+        }
+    }
+
+    /** Enqueues a high-priority camera command (runs ahead of background thumbnails). */
+    fun enqueue(command: (EosCamera) -> Unit) {
+        commands.add(command)
+    }
+
+    /** Enqueues a low-priority task (e.g., thumbnail fetch) that runs when no user command or Live View frame needs the link. */
+    fun enqueueLowPriority(command: (EosCamera) -> Unit) {
+        lowPriority.add(command)
+    }
+
+    fun clearLowPriority() {
+        lowPriority.clear()
+    }
+
+    fun publishProps(camera: EosCamera) {
+        _state.update { it.copy(props = camera.props.value, available = camera.available.value) }
+    }
+
+    fun incrementShots() {
+        _state.update { it.copy(shots = it.shots + 1) }
+    }
+
+    fun setNotice(message: String) {
+        _state.update { it.copy(message = message) }
+    }
+
+    @Synchronized
+    private fun startSession(app: Context) {
+        sessionJob?.cancel()
+        commands.clear()
+        lowPriority.clear()
+        _state.value = State(
+            phase = PhaseState.Connecting,
+            message = "Connecting to camera…",
+            activeConsumers = consumers.toSet(),
+        )
+        sessionJob = scope.launch { runLoop(app) }
+    }
+
+    @Synchronized
+    private fun teardownLocked(keepConsumers: Boolean = false) {
+        sessionJob?.cancel()
+        sessionJob = null
+        commands.clear()
+        lowPriority.clear()
+        directNetwork?.close()
+        directNetwork = null
+        if (usedBleHandoff) {
+            usedBleHandoff = false
+            LinkBus.releaseWifi()
+        } else {
+            appContext?.let { EosConnector.release(it) }
+        }
+        _state.value = State(activeConsumers = if (keepConsumers) consumers.toSet() else emptySet())
+    }
+
+    private fun guid(): ByteArray {
+        val existing = CameraPrefs.current.eosGuid
+        if (existing.length == 32) return Hex.decode(existing)
+        // Prefer the paired BLE identity UUID (matches Camera Connect's single EOSCore UUID)
+        val bleId = CameraPrefs.current.camera?.idHex?.takeIf { it.length == 32 }
+        if (bleId != null) {
+            CameraPrefs.update { it.copy(eosGuid = bleId) }
+            return Hex.decode(bleId)
+        }
+        val fresh = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        CameraPrefs.update { it.copy(eosGuid = Hex.encode(fresh)) }
+        return fresh
+    }
+
+    private suspend fun runLoop(context: Context) {
+        var attempt = 0
+        while (currentCoroutineContext().isActive && consumers.isNotEmpty()) {
+            attempt++
+            val result = try {
+                connectOnce(context)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                EosConnector.Result.Failed("Could not connect: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+            }
+
+            when (result) {
+                is EosConnector.Result.Connected -> {
+                    attempt = 0
+                    runConnected(result.camera)
+                    if (!currentCoroutineContext().isActive || consumers.isEmpty()) return
+                    _state.update {
+                        it.copy(
+                            phase = PhaseState.Connecting,
+                            message = "Camera connection dropped. Reconnecting…",
+                            liveViewOn = false,
+                            frame = null,
+                        )
+                    }
+                    releaseNetworkOnly(context)
+                    delay(1_500)
+                }
+                is EosConnector.Result.Failed -> {
+                    log("try $attempt failed: ${result.reason}")
+                    releaseNetworkOnly(context)
+                    if (attempt >= 2) {
+                        _state.update {
+                            it.copy(
+                                phase = PhaseState.Failed,
+                                message = result.reason,
+                                liveViewOn = false,
+                                frame = null,
+                            )
+                        }
+                        return
+                    }
+                    _state.update { it.copy(phase = PhaseState.Connecting, message = "${result.reason} Retrying…") }
+                    delay(1_500)
+                }
+            }
+        }
+    }
+
+    private fun releaseNetworkOnly(context: Context) {
+        directNetwork?.close()
+        directNetwork = null
+        if (usedBleHandoff) {
+            usedBleHandoff = false
+            LinkBus.releaseWifi()
+        } else {
+            EosConnector.release(context)
+        }
+    }
+
+    private suspend fun connectOnce(context: Context): EosConnector.Result {
+        val settings = CameraPrefs.current
+        val ipHint = settings.cameraIp.trim()
+        val bleStatus = LinkBus.status.value
+        val bleAvailable = settings.camera != null && !settings.paused && (
+            bleStatus.connected ||
+                bleStatus.phase == Phase.Searching ||
+                bleStatus.phase == Phase.Connecting ||
+                bleStatus.phase == Phase.Waiting
+            )
+
+        // 1. Explicit manual IP takes priority if set
+        if (ipHint.isNotEmpty()) {
+            _state.update { it.copy(phase = PhaseState.Connecting, message = "Connecting to $ipHint…") }
+            return EosConnector.connect(context, ipHint, guid(), log = ::log)
+        }
+
+        // 2. Zero-tap BLE -> 5 GHz Wi-Fi handoff when BLE camera is paired and active
+        if (bleAvailable) {
+            _state.update { it.copy(phase = PhaseState.Connecting, message = "Waking camera Wi-Fi…") }
+            when (val wifi = LinkBus.acquireWifi { status -> _state.update { it.copy(phase = PhaseState.Connecting, message = status) } }) {
+                is WifiHandoffResult.Joined -> {
+                    usedBleHandoff = true
+                    _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session…") }
+                    return EosConnector.connectOverNetwork(context, wifi.network.network, wifi.network.host, guid(), log = ::log)
+                }
+                is WifiHandoffResult.Failed -> {
+                    log("BLE handoff failed: ${wifi.reason}")
+                    // Fall through to direct Wi-Fi SSID if configured, otherwise surface the BLE reason
+                    if (settings.wifiSsid.isBlank()) {
+                        return EosConnector.Result.Failed(wifi.reason)
+                    }
+                }
+            }
+        }
+
+        // 3. Direct from-scratch Wi-Fi join using SSID + password (no Bluetooth needed!)
+        if (settings.wifiSsid.isNotBlank()) {
+            val ssid = settings.wifiSsid.trim()
+            _state.update { it.copy(phase = PhaseState.Connecting, message = "Joining $ssid…") }
+            val net = CameraWifi.join(context, ssid, settings.wifiPass, timeoutMs = 45_000, log = ::log)
+            if (net != null) {
+                directNetwork = net
+                net.bindProcess()
+                _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session (confirm on camera if asked)…") }
+                return EosConnector.connectOverNetwork(context, net.network, net.host, guid(), answerTimeoutMs = 30_000, log = ::log)
+            }
+            return EosConnector.Result.Failed("Could not join '$ssid'. Check the Wi-Fi name and password on your camera's screen.")
+        }
+
+        // 4. Fallback: phone is already manually joined to the camera's Wi-Fi network
+        _state.update { it.copy(phase = PhaseState.Connecting, message = "Looking for camera on Wi-Fi…") }
+        return EosConnector.connect(context, "", guid(), answerTimeoutMs = 20_000, log = ::log)
+    }
+
+    private suspend fun runConnected(camera: EosCamera) {
+        try {
+            _state.update {
+                it.copy(
+                    phase = PhaseState.Connected,
+                    message = "",
+                    model = camera.model,
+                    props = camera.props.value,
+                    available = camera.available.value,
+                    liveViewOn = camera.liveViewOn,
+                )
+            }
+            if (CameraPrefs.current.autoTime) {
+                val ok = camera.setClock(System.currentTimeMillis() / 1000)
+                log("clock synced from phone: $ok")
+            }
+            if (liveViewWanted && !camera.liveViewOn) {
+                val ok = camera.startLiveView()
+                _state.update { it.copy(liveViewOn = ok) }
+                log("auto-started live view: $ok")
+            }
+
+            var lastEventsNs = 0L
+            while (currentCoroutineContext().isActive && consumers.isNotEmpty()) {
+                var didWork = false
+
+                // 1. Drain high-priority user commands
+                while (true) {
+                    val cmd = commands.poll() ?: break
+                    didWork = true
+                    cmd(camera)
+                }
+
+                // 2. Sync desired Live View state
+                if (liveViewWanted && !camera.liveViewOn) {
+                    val ok = camera.startLiveView()
+                    _state.update { it.copy(liveViewOn = ok) }
+                } else if (!liveViewWanted && camera.liveViewOn) {
+                    camera.stopLiveView()
+                    _state.update { it.copy(liveViewOn = false, frame = null) }
+                }
+
+                // 3. Stream Live View frame OR run one low-priority thumbnail task
+                if (camera.liveViewOn) {
+                    didWork = true
+                    camera.liveViewFrame()?.let { jpeg ->
+                        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.let { bitmap ->
+                            _state.update { it.copy(frame = bitmap.asImageBitmap()) }
+                        }
+                    } ?: delay(35)
+                } else {
+                    val thumbCmd = lowPriority.poll()
+                    if (thumbCmd != null) {
+                        didWork = true
+                        thumbCmd(camera)
+                    }
+                }
+
+                // 4. Poll EOS events (property updates + newly shot photos!)
+                val nowNs = System.nanoTime()
+                val pollIntervalNs = if (camera.liveViewOn) 300_000_000L else 1_200_000_000L
+                if (nowNs - lastEventsNs >= pollIntervalNs) {
+                    val added = camera.pollEvents()
+                    publishProps(camera)
+                    for (ev in added) {
+                        val item = camera.getObjectInfo(ev.handle, ev.sizeBytes)
+                        if (item != null && item.isMedia) {
+                            log("new shot detected on camera: ${item.filename} (${item.kind.badge}, ${item.sizeBytes} B)")
+                            _newPhotos.tryEmit(item)
+                        }
+                    }
+                    lastEventsNs = nowNs
+                }
+
+                if (!didWork) delay(50)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("session ended: ${e.javaClass.simpleName} ${e.message ?: ""}")
+        } finally {
+            runCatching { camera.close() }
+        }
+    }
+}

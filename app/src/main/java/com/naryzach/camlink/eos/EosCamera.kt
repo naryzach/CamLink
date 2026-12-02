@@ -44,17 +44,27 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         log("camera session open: $model, ${_props.value.size} settings")
     }
 
-    /** Asks what changed since last time and updates [props] and [available]. */
-    fun pollEvents() {
+    /** Asks what changed since last time, updates [props]/[available], and returns any newly created object events. */
+    fun pollEvents(): List<EosEvent.ObjectAdded> {
         val reply = client.operation(Eos.OP_GET_EVENT)
-        if (!reply.ok) return
+        if (!reply.ok) return emptyList()
+        val added = ArrayList<EosEvent.ObjectAdded>()
         for (event in EosEvents.parse(reply.data)) {
             when (event) {
                 is EosEvent.PropChanged -> _props.value = _props.value + (event.prop to event.value)
                 is EosEvent.AvailList -> _available.value = _available.value + (event.prop to event.values)
+                is EosEvent.ObjectAdded -> added += event
                 is EosEvent.Other -> Unit
             }
         }
+        return added
+    }
+
+    /** Fetches metadata for a single object handle via standard PTP GetObjectInfo (0x1008). */
+    fun getObjectInfo(handle: Int, fallbackSizeBytes: Long = 0L): CameraMediaItem? {
+        val reply = client.operation(EosFiles.OP_GET_OBJECT_INFO, handle)
+        if (!reply.ok || reply.data.isEmpty()) return null
+        return EosFiles.parseObjectInfo(handle, reply.data, fallbackSizeBytes)
     }
 
     fun setProp(prop: Int, value: Int): Boolean {

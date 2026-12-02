@@ -144,11 +144,62 @@ class CanonSession(
         return null
     }
 
+    /**
+     * Camera Connect's exact first-time pairing sequence (verified from com.canon.eos.p.B / g.b / t0.c):
+     * 1. Write 01+name to CHR_NAME (00010006) and wait for the user to press OK on the camera (0x02 indication).
+     * 2. Read pairing state, subscribe to all Canon characteristics (including Wi-Fi & GPS), read Wi-Fi caps.
+     * 3. Write UUID (03), nickname (04), and device type SMARTPHONE (05 02) to CHR_IDENTITY (0001000a).
+     * 4. Request Wi-Fi access point config (0a on 00020002) BEFORE writing SUCCESS (01) to 0001000a.
+     */
+    private suspend fun pairLikeCameraConnect(): Failure? {
+        log("pairing from scratch the way Camera Connect does")
+        if (!gatt.enableIndications(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_NAME)) log("could not subscribe to the pairing answer")
+        val name = identity.name.toByteArray(Charsets.UTF_8)
+        log("writing name")
+        if (!gatt.write(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_NAME, prefixed(CanonProtocol.STEP_NAME, name))) {
+            return Failure.WriteFailed("name")
+        }
+        if (pairResult.value == NO_ANSWER) {
+            _stage.value = Stage.ConfirmOnCamera
+            log("waiting for the user to confirm on the camera")
+            withTimeoutOrNull(confirmTimeoutMs) { pairResult.first { it != NO_ANSWER } }
+        }
+        when (pairResult.value) {
+            CanonProtocol.PAIR_ACCEPT -> Unit
+            NO_ANSWER -> return Failure.NoConfirmation
+            else -> return Failure.Rejected
+        }
+        val state = gatt.read(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_PAIRING_STATE)
+        log("pairing state: ${state?.joinToString("") { "%02x".format(it.toInt() and 0xFF) } ?: "unreadable"}")
+        for ((service, characteristic) in CanonProtocol.RECONNECT_SUBSCRIPTIONS) {
+            if (gatt.hasService(service)) gatt.enableIndications(service, characteristic)
+        }
+        if (gatt.hasService(CanonProtocol.WIFI_SERVICE)) {
+            gatt.read(CanonProtocol.WIFI_SERVICE, CanonProtocol.CHR_WIFI_CAPS)
+        }
+        val identitySteps = listOf(
+            "id" to prefixed(CanonProtocol.STEP_UUID, identity.id),
+            "name again" to prefixed(CanonProtocol.STEP_NAME_AGAIN, name),
+            "device type" to byteArrayOf(CanonProtocol.STEP_ASK_USER.toByte(), 0x02),
+        )
+        for ((label, bytes) in identitySteps) {
+            log("writing $label")
+            if (!gatt.write(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_IDENTITY, bytes)) return Failure.WriteFailed(label)
+        }
+        if (gatt.hasService(CanonProtocol.WIFI_SERVICE)) {
+            wifi.requestAccessPoint()
+        }
+        log("saying success")
+        if (!gatt.write(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_IDENTITY, CanonProtocol.PAIRING_DONE)) return Failure.WriteFailed("success")
+        _stage.value = Stage.Paired
+        return null
+    }
+
     private suspend fun handshake(): Failure? {
         if (!gatt.hasService(CanonProtocol.PAIRING_SERVICE)) return Failure.NotACanonCamera
-        if (initPath && alreadyPaired) {
+        if (initPath) {
             _stage.value = Stage.Identifying
-            return reconnect()
+            return if (alreadyPaired) reconnect() else pairLikeCameraConnect()
         }
 
         _stage.value = Stage.Identifying

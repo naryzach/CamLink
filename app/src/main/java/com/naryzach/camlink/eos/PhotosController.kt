@@ -2,31 +2,22 @@ package com.naryzach.camlink.eos
 
 import android.content.Context
 import com.naryzach.camlink.data.CameraPrefs
-import com.naryzach.camlink.data.Hex
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.link.LinkBus
-import com.naryzach.camlink.link.WifiHandoffResult
 import com.naryzach.camlink.media.Cr3Extractor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
-import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.LinkedBlockingDeque
 
-/** Controls browsing, thumbnail loading, and downloading photos from the camera over Wi-Fi. */
+/** Controls browsing, thumbnail loading, and downloading photos from the camera over the shared [CameraWifiHub] session. */
 object PhotosController {
     enum class Phase { Idle, Connecting, Ready, Failed }
 
@@ -52,59 +43,107 @@ object PhotosController {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var job: Job? = null
     private var appContext: Context? = null
-    private var usedBleHandoff = false
-
-    private val commands = ConcurrentLinkedQueue<(EosCamera) -> Unit>()
-    private val thumbQueue = LinkedBlockingDeque<CameraMediaItem>()
+    private var active = false
+    private var loadedForSession = false
     private val thumbRequested = ConcurrentHashMap.newKeySet<Int>()
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
+    init {
+        scope.launch {
+            CameraWifiHub.state.collect { hub ->
+                if (!active) return@collect
+                when (hub.phase) {
+                    CameraWifiHub.PhaseState.Idle -> {
+                        loadedForSession = false
+                        _ui.value = UiState()
+                    }
+                    CameraWifiHub.PhaseState.Connecting -> {
+                        loadedForSession = false
+                        _ui.update { it.copy(phase = Phase.Connecting, message = hub.message.ifEmpty { "Connecting to camera…" }) }
+                    }
+                    CameraWifiHub.PhaseState.Failed -> {
+                        loadedForSession = false
+                        _ui.update { it.copy(phase = Phase.Failed, message = hub.message, download = null) }
+                    }
+                    CameraWifiHub.PhaseState.Connected -> {
+                        if (!loadedForSession) {
+                            loadedForSession = true
+                            _ui.update { it.copy(phase = Phase.Connecting, message = "Reading memory cards…", model = hub.model) }
+                            CameraWifiHub.enqueue { cam -> loadInitialCards(cam) }
+                        }
+                    }
+                }
+            }
+        }
+        // Prepend any photo taken while connected so the grid stays live without full card reloads!
+        scope.launch {
+            CameraWifiHub.newPhotos.collect { item ->
+                if (!active || _ui.value.phase != Phase.Ready) return@collect
+                val sid = _ui.value.selectedStorageId
+                if (item.storageId == 0 || item.storageId == sid) {
+                    _ui.update { state ->
+                        if (state.items.any { it.handle == item.handle }) state
+                        else state.copy(items = listOf(item) + state.items)
+                    }
+                }
+            }
+        }
+    }
+
     private fun log(line: String) = LinkBus.log("photos: $line")
 
     fun connect(context: Context) {
-        if (job?.isActive == true) return
         val app = context.applicationContext
         appContext = app
-        LiveController.disconnect()
-        commands.clear()
-        thumbQueue.clear()
+        active = true
         thumbRequested.clear()
-        _ui.value = UiState(phase = Phase.Connecting, message = "Waking camera Wi-Fi…")
-        job = scope.launch { runSession(app) }
+        if (CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connected && _ui.value.items.isNotEmpty()) {
+            // Instant reuse of already-loaded card list!
+            loadedForSession = true
+            _ui.update { it.copy(phase = Phase.Ready, message = "") }
+            CameraWifiHub.acquire(app, CameraWifiHub.Consumer.Photos)
+            return
+        }
+        loadedForSession = false
+        _ui.value = UiState(phase = Phase.Connecting, message = "Connecting to camera…")
+        CameraWifiHub.acquire(app, CameraWifiHub.Consumer.Photos)
+    }
+
+    fun retry(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        active = true
+        loadedForSession = false
+        thumbRequested.clear()
+        _ui.value = UiState(phase = Phase.Connecting, message = "Connecting to camera…")
+        CameraWifiHub.retry(app, CameraWifiHub.Consumer.Photos)
     }
 
     fun disconnect() {
-        job?.cancel()
-        job = null
-        commands.clear()
-        thumbQueue.clear()
+        active = false
+        loadedForSession = false
         thumbRequested.clear()
-        if (usedBleHandoff) {
-            usedBleHandoff = false
-            LinkBus.releaseWifi()
-        } else {
-            appContext?.let { EosConnector.release(it) }
-        }
+        CameraWifiHub.clearLowPriority()
+        CameraWifiHub.release(CameraWifiHub.Consumer.Photos)
         _ui.value = UiState()
     }
 
     fun selectStorage(storageId: Int) {
         if (storageId == _ui.value.selectedStorageId) return
         _ui.update { it.copy(selectedStorageId = storageId, items = emptyList(), notice = "Loading card…") }
-        thumbQueue.clear()
         thumbRequested.clear()
-        commands.add { camera -> loadStorage(camera, storageId) }
+        CameraWifiHub.clearLowPriority()
+        CameraWifiHub.enqueue { cam -> loadStorage(cam, storageId) }
     }
 
     fun refresh() {
         val sid = _ui.value.selectedStorageId
         if (sid == 0) return
         _ui.update { it.copy(notice = "Refreshing…") }
-        commands.add { camera -> loadStorage(camera, sid) }
+        CameraWifiHub.enqueue { cam -> loadStorage(cam, sid) }
     }
 
     fun requestThumbnail(context: Context, item: CameraMediaItem) {
@@ -115,23 +154,20 @@ object PhotosController {
             return
         }
         if (thumbRequested.add(item.handle)) {
-            // LIFO: newest scrolled-into-view tiles load first
-            thumbQueue.addFirst(item)
-            while (thumbQueue.size > 60) {
-                thumbQueue.pollLast()?.let { thumbRequested.remove(it.handle) }
-            }
+            val app = context.applicationContext
+            CameraWifiHub.enqueueLowPriority { cam -> fetchThumb(app, cam, item) }
         }
     }
 
     fun download(context: Context, items: List<CameraMediaItem>, mode: String = CameraPrefs.current.downloadMode) {
         if (items.isEmpty()) return
         val app = context.applicationContext
-        commands.add { camera -> runDownloads(app, camera, items, mode) }
+        CameraWifiHub.enqueue { cam -> runDownloads(app, cam, items, mode) }
     }
 
     fun deleteFromCamera(item: CameraMediaItem) {
-        commands.add { camera ->
-            val ok = camera.deleteObject(item.handle)
+        CameraWifiHub.enqueue { cam ->
+            val ok = cam.deleteObject(item.handle)
             if (ok) {
                 _ui.update { it.copy(items = it.items.filterNot { m -> m.handle == item.handle }, notice = "Deleted ${item.filename} from camera") }
             } else {
@@ -140,92 +176,15 @@ object PhotosController {
         }
     }
 
-    private fun thumbFile(context: Context, item: CameraMediaItem): File {
-        val dir = File(context.applicationContext.cacheDir, "cam_thumbs").apply { mkdirs() }
-        return File(dir, "${item.storageId}_${item.handle}.jpg")
-    }
-
-    private fun guid(): ByteArray {
-        val existing = CameraPrefs.current.eosGuid
-        if (existing.length == 32) return Hex.decode(existing)
-        val fresh = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        CameraPrefs.update { it.copy(eosGuid = Hex.encode(fresh)) }
-        return fresh
-    }
-
-    private suspend fun runSession(context: Context) {
-        val ipHint = CameraPrefs.current.cameraIp.trim()
-        val result = try {
-            if (ipHint.isEmpty() && LinkBus.status.value.connected) {
-                when (val wifi = LinkBus.acquireWifi { status -> _ui.update { it.copy(phase = Phase.Connecting, message = status) } }) {
-                    is WifiHandoffResult.Joined -> {
-                        usedBleHandoff = true
-                        _ui.update { it.copy(phase = Phase.Connecting, message = "Opening camera session…") }
-                        EosConnector.connectOverNetwork(context, wifi.network.network, wifi.network.host, guid(), log = ::log)
-                    }
-                    is WifiHandoffResult.Failed -> EosConnector.Result.Failed(wifi.reason)
-                }
-            } else {
-                _ui.update { it.copy(phase = Phase.Connecting, message = "Looking for camera over Wi-Fi…") }
-                EosConnector.connect(context, ipHint, guid(), "CamLink", log = ::log)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            EosConnector.Result.Failed("Could not connect: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
-        }
-
-        if (result !is EosConnector.Result.Connected) {
-            val reason = (result as EosConnector.Result.Failed).reason
-            log("connect failed: $reason")
-            _ui.value = UiState(phase = Phase.Failed, message = reason)
-            if (usedBleHandoff) {
-                usedBleHandoff = false
-                LinkBus.releaseWifi()
-            }
+    private fun loadInitialCards(camera: EosCamera) {
+        val storages = camera.listStorages()
+        if (storages.isEmpty()) {
+            _ui.update { it.copy(phase = Phase.Failed, message = "No memory card found in the camera.") }
             return
         }
-
-        val camera = result.camera
-        try {
-            _ui.update { it.copy(phase = Phase.Connecting, message = "Reading memory cards…", model = camera.model) }
-            val storages = camera.listStorages()
-            if (storages.isEmpty()) {
-                _ui.value = UiState(phase = Phase.Failed, message = "No memory card found in the camera.")
-                return
-            }
-            val firstId = storages.first().id
-            _ui.update { it.copy(phase = Phase.Ready, message = "", storages = storages, selectedStorageId = firstId) }
-            loadStorage(camera, firstId)
-
-            var lastKeepAlive = System.nanoTime()
-            while (currentCoroutineContext().isActive) {
-                var didWork = false
-                while (true) {
-                    val cmd = commands.poll() ?: break
-                    didWork = true
-                    cmd(camera)
-                }
-                val thumbItem = thumbQueue.pollFirst()
-                if (thumbItem != null) {
-                    didWork = true
-                    fetchThumb(context, camera, thumbItem)
-                }
-                val now = System.nanoTime()
-                if (now - lastKeepAlive > 4_000_000_000L) {
-                    camera.pollEvents()
-                    lastKeepAlive = now
-                }
-                if (!didWork) delay(60)
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log("session ended: ${e.javaClass.simpleName} ${e.message ?: ""}")
-            _ui.update { it.copy(phase = Phase.Failed, message = "Lost connection to camera: ${e.message ?: e.javaClass.simpleName}", download = null) }
-        } finally {
-            camera.close()
-        }
+        val firstId = storages.first().id
+        _ui.update { it.copy(phase = Phase.Ready, message = "", storages = storages, selectedStorageId = firstId, notice = "Loading photos…") }
+        loadStorage(camera, firstId)
     }
 
     private fun loadStorage(camera: EosCamera, storageId: Int) {
@@ -234,7 +193,7 @@ object PhotosController {
         val cachedMap = mutableMapOf<Int, String>()
         val ctx = appContext
         if (ctx != null) {
-            for (item in items.take(120)) {
+            for (item in items.take(150)) {
                 val f = thumbFile(ctx, item)
                 if (f.isFile && f.length() > 64) cachedMap[item.handle] = f.absolutePath
             }
@@ -307,7 +266,7 @@ object PhotosController {
                         } else {
                             log("CR3->JPEG failed for ${item.filename}; saving RAW fallback")
                             val saved = PhotoStore.saveToGallery(
-                                context, tmpFile, item.filename, item.filename, "application/octet-stream", "CR3", item.epochSeconds, cachedThumb,
+                                context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, cachedThumb,
                             )
                             if (saved != null) itemSaved = true
                         }
@@ -315,9 +274,10 @@ object PhotosController {
                     }
                     if (wantRaw) {
                         val saved = PhotoStore.saveToGallery(
-                            context, tmpFile, item.filename, item.filename, "application/octet-stream", "CR3", item.epochSeconds, cachedThumb,
+                            context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, cachedThumb,
                         )
                         if (saved != null) itemSaved = true
+                        log("saved original RAW ${item.filename}: ${tmpFile.length()} B -> ${saved?.contentUri}")
                     }
                     if (itemSaved) savedCount++ else failedCount++
                 } else {
@@ -344,5 +304,10 @@ object PhotosController {
         _ui.update { it.copy(download = null, notice = msg) }
         log("download batch done: $msg")
         if (savedCount > 0) com.naryzach.camlink.sync.SyncController.scheduleAutoSync(context)
+    }
+
+    internal fun thumbFile(context: Context, item: CameraMediaItem): File {
+        val dir = File(context.applicationContext.cacheDir, "cam_thumbs").apply { mkdirs() }
+        return File(dir, "${item.storageId}_${item.handle}.jpg")
     }
 }

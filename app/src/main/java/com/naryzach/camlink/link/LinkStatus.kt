@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import java.time.LocalTime
 
@@ -84,7 +85,7 @@ object LinkBus {
     private val _status = MutableStateFlow(LinkStatus())
     val status: StateFlow<LinkStatus> = _status.asStateFlow()
 
-    private val _commands = MutableSharedFlow<CameraCommand>(extraBufferCapacity = 4)
+    private val _commands = MutableSharedFlow<CameraCommand>(extraBufferCapacity = 8)
 
     /** Commands for the camera; the service listens only while it has a link, so a command with no link is dropped. */
     val commands: SharedFlow<CameraCommand> = _commands.asSharedFlow()
@@ -93,10 +94,21 @@ object LinkBus {
         _commands.tryEmit(command)
     }
 
-    /** Asks [LinkService] to wake and join the camera's Wi-Fi over Bluetooth. */
+    /** Asks [LinkService] to wake and join the camera's Wi-Fi over Bluetooth. Waits briefly if BLE is mid-reconnect. */
     suspend fun acquireWifi(onStatus: (String) -> Unit = {}): WifiHandoffResult {
         if (!_status.value.connected) {
-            return WifiHandoffResult.Failed("Camera is not connected over Bluetooth.")
+            val phase = _status.value.phase
+            if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting) {
+                onStatus("Waiting for Bluetooth camera link…")
+                val up = kotlinx.coroutines.withTimeoutOrNull(6_000) {
+                    _status.first { it.connected }
+                }
+                if (up == null) {
+                    return WifiHandoffResult.Failed("Camera is not connected over Bluetooth.")
+                }
+            } else {
+                return WifiHandoffResult.Failed("Camera is not connected over Bluetooth.")
+            }
         }
         val deferred = kotlinx.coroutines.CompletableDeferred<WifiHandoffResult>()
         _commands.tryEmit(CameraCommand.AcquireWifi(onStatus, deferred))

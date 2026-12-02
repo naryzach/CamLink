@@ -28,18 +28,22 @@ data class SavedPhoto(
     val sizeBytes: Long,
     val takenEpochSec: Long,
     val downloadedAtSec: Long,
-    /** MediaStore content:// URI so Android gallery and SFTP uploader can read it. */
+    /** MediaStore content:// URI when saved to phone gallery/Downloads (empty for backup-only staged originals). */
     val contentUri: String,
-    /** Small cached JPEG thumbnail path inside app cacheDir for instant grid display. */
+    /** Small cached JPEG thumbnail path inside app filesDir for instant grid display. */
     val thumbPath: String = "",
     val backedUpAtSec: Long = 0L,
     val remotePath: String = "",
+    /** Temporary local file path in files/backup_staging/ awaiting SFTP upload (auto-deleted after backup). */
+    val stagedPath: String = "",
 ) {
     val isBackedUp: Boolean get() = backedUpAtSec > 0L
+    val isOnPhone: Boolean get() = contentUri.isNotEmpty()
+    val hasLocalSource: Boolean get() = contentUri.isNotEmpty() || (stagedPath.isNotEmpty() && File(stagedPath).isFile)
 }
 
 /**
- * Tracks photos downloaded to this phone and which ones have been backed up to the user's server.
+ * Tracks photos downloaded to this phone and full-quality originals queued/backed up to the user's server.
  * Persisted as JSON in `files/photo_catalog.json`.
  */
 object PhotoStore {
@@ -48,6 +52,7 @@ object PhotoStore {
 
     private lateinit var catalogFile: File
     private lateinit var thumbDir: File
+    private lateinit var stagingDir: File
     private var initialized = false
 
     @Synchronized
@@ -56,8 +61,72 @@ object PhotoStore {
         val app = context.applicationContext
         catalogFile = File(app.filesDir, "photo_catalog.json")
         thumbDir = File(app.filesDir, "photo_thumbs").apply { mkdirs() }
+        stagingDir = File(app.filesDir, "backup_staging").apply { mkdirs() }
         _items.value = load()
         initialized = true
+    }
+
+    /** True when the original full-quality camera file [sourceFilename] is already backed up or queued for backup. */
+    fun isFullQualityTracked(sourceFilename: String): Boolean =
+        _items.value.any {
+            it.sourceFilename.equals(sourceFilename, ignoreCase = true) &&
+                it.filename.equals(sourceFilename, ignoreCase = true) &&
+                (it.isBackedUp || it.hasLocalSource)
+        }
+
+    /** True when the original full-quality camera file [sourceFilename] has been verified on the SFTP server. */
+    fun isFullQualityBackedUp(sourceFilename: String): Boolean =
+        _items.value.any {
+            it.sourceFilename.equals(sourceFilename, ignoreCase = true) &&
+                it.filename.equals(sourceFilename, ignoreCase = true) &&
+                it.isBackedUp
+        }
+
+    /**
+     * Stages an untouched full-quality original file from the camera in app storage for SFTP backup
+     * (without cluttering the phone gallery). Once SFTP upload succeeds, the staging file is deleted automatically.
+     */
+    fun stageForBackup(
+        context: Context,
+        sourceFile: File,
+        sourceFilename: String,
+        mimeType: String,
+        formatBadge: String,
+        takenEpochSec: Long,
+        thumbJpeg: ByteArray? = null,
+    ): SavedPhoto? {
+        init(context)
+        val safeName = sourceFilename.replace("/", "_").replace("\\", "_")
+        val id = "orig_${System.currentTimeMillis()}_${safeName.hashCode().toUInt()}"
+        val dest = File(stagingDir, "${id}_$safeName")
+        val moved = sourceFile.renameTo(dest)
+        if (!moved) {
+            runCatching {
+                FileInputStream(sourceFile).use { input ->
+                    FileOutputStream(dest).use { out -> input.copyTo(out, 65_536) }
+                }
+            }.onFailure {
+                dest.delete()
+                return null
+            }
+            sourceFile.delete()
+        }
+        val savedThumb = saveThumb(id, thumbJpeg, if (mimeType == "image/jpeg") dest else null)
+        val photo = SavedPhoto(
+            id = id,
+            sourceFilename = sourceFilename,
+            filename = sourceFilename,
+            mimeType = mimeType,
+            formatBadge = formatBadge,
+            sizeBytes = dest.length(),
+            takenEpochSec = takenEpochSec,
+            downloadedAtSec = System.currentTimeMillis() / 1000L,
+            contentUri = "",
+            thumbPath = savedThumb,
+            stagedPath = dest.absolutePath,
+        )
+        addOrUpdate(photo)
+        return photo
     }
 
     /** Saves [sourceFile] into Android's MediaStore (`Pictures/CamLink`, `Movies/CamLink`, or `Download/CamLink`) and records it. */
@@ -135,7 +204,13 @@ object PhotoStore {
     @Synchronized
     fun markBackedUp(id: String, remotePath: String) {
         val now = System.currentTimeMillis() / 1000L
-        val next = _items.value.map { if (it.id == id) it.copy(backedUpAtSec = now, remotePath = remotePath) else it }
+        val next = _items.value.map {
+            if (it.id == id) {
+                // Delete temporary staging copy once verified on SFTP server so phone storage stays clean
+                if (it.stagedPath.isNotEmpty()) runCatching { File(it.stagedPath).delete() }
+                it.copy(backedUpAtSec = now, remotePath = remotePath, stagedPath = "")
+            } else it
+        }
         _items.value = next
         save(next)
     }
@@ -173,6 +248,7 @@ object PhotoStore {
                     thumbPath = o.optString("thumbPath", ""),
                     backedUpAtSec = o.optLong("backedUpAtSec", 0L),
                     remotePath = o.optString("remotePath", ""),
+                    stagedPath = o.optString("stagedPath", ""),
                 )
             }
         }.getOrDefault(emptyList())
@@ -195,6 +271,7 @@ object PhotoStore {
                     put("thumbPath", p.thumbPath)
                     put("backedUpAtSec", p.backedUpAtSec)
                     put("remotePath", p.remotePath)
+                    put("stagedPath", p.stagedPath)
                 },
             )
         }
