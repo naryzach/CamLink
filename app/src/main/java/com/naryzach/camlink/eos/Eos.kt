@@ -162,12 +162,47 @@ object EosValues {
         else -> "WB %02x".format(code)
     }
 
+    fun driveMode(code: Int): String = when (code) {
+        0 -> "Single"
+        1 -> "Continuous"
+        4 -> "Continuous H+"
+        5 -> "Continuous L"
+        6 -> "Continuous H"
+        0x10 -> "Timer 10s"
+        0x11 -> "Timer 2s"
+        else -> "Drive %02x".format(code)
+    }
+
+    fun metering(code: Int): String = when (code) {
+        1 -> "Spot"
+        3 -> "Evaluative"
+        4 -> "Partial"
+        5 -> "Center-weighted"
+        else -> "Meter %02x".format(code)
+    }
+
+    fun afMethod(code: Int): String = when (code) {
+        0x00 -> "1-point AF"
+        0x01 -> "Expand AF"
+        0x02 -> "Expand AF around"
+        0x04 -> "Flexible Zone 1"
+        0x05 -> "Flexible Zone 2"
+        0x06 -> "Flexible Zone 3"
+        0x08 -> "Whole area AF"
+        0x0A -> "Spot AF"
+        0x0E -> "Tracking"
+        else -> "AF %02x".format(code)
+    }
+
     fun label(prop: Int, code: Int): String = when (prop) {
         Eos.PROP_ISO -> iso(code)
         Eos.PROP_AV -> aperture(code)
         Eos.PROP_TV -> shutter(code)
         Eos.PROP_EXP_COMP -> exposureComp(code)
         Eos.PROP_WB -> whiteBalance(code)
+        Eos.PROP_DRIVE_MODE -> driveMode(code)
+        Eos.PROP_METERING -> metering(code)
+        Eos.PROP_AF_METHOD -> afMethod(code)
         else -> "0x%x".format(code)
     }
 }

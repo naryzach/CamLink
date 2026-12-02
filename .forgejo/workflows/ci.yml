@@ -1,0 +1,17 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Test and assemble debug APK
+    runs-on: linux
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and assemble debug APK
+        run: sh ./gradlew --no-daemon --console=plain -Dorg.gradle.jvmargs=-Xmx2g -Dorg.gradle.workers.max=2 :app:testDebugUnitTest :app:assembleDebug

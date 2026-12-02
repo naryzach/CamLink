@@ -9,12 +9,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import com.naryzach.camlink.link.WifiProbe
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -62,8 +59,8 @@ fun SettingsTab(p: PermissionActions) {
 
         Section("Camera Wi-Fi") {
             Text(
-                "Live view, photos and camera settings travel over Wi-Fi. The phone and the camera must be on the same network: your home Wi-Fi, or this phone's hotspot. " +
-                    "On the camera, set its Wi-Fi to connect to a computer (EOS Utility) on that network. CamLink finds the camera by itself; type its address only if that fails.",
+                "When Bluetooth is connected, CamLink wakes and joins your camera's 5 GHz Wi-Fi automatically for Live View and photo transfer (exclude CamLink from any VPN such as Tailscale split tunneling). " +
+                    "Leave the address blank unless connecting over a manual network.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -109,7 +106,7 @@ fun SettingsTab(p: PermissionActions) {
             )
             SwitchRow(
                 "Keep the camera's clock in sync",
-                "Every position sent to the camera carries the exact time. Setting the clock directly from here is not built yet.",
+                "Sets the camera's clock automatically whenever Live View connects, and includes exact UTC time in every GPS fix.",
                 settings.autoTime,
             ) { on -> CameraPrefs.update { it.copy(autoTime = on) } }
             Text(

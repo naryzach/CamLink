@@ -7,6 +7,10 @@ lifecycle = "2.8.7"
 composeBom = "2024.12.01"
 coroutines = "1.9.0"
 playServicesLocation = "21.3.0"
+work = "2.10.0"
+jsch = "0.2.21"
+sshd = "2.14.0"
+slf4j = "2.0.16"
 junit = "4.13.2"
 
 [libraries]
@@ -23,6 +27,10 @@ androidx-compose-material-icons-extended = { group = "androidx.compose.material"
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutines" }
 play-services-location = { group = "com.google.android.gms", name = "play-services-location", version.ref = "playServicesLocation" }
+androidx-work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "work" }
+jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
+sshd-sftp = { group = "org.apache.sshd", name = "sshd-sftp", version.ref = "sshd" }
+slf4j-nop = { group = "org.slf4j", name = "slf4j-nop", version.ref = "slf4j" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

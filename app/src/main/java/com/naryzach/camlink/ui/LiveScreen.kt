@@ -67,6 +67,12 @@ private val SIMPLE = listOf(
     Setting("White balance", Eos.PROP_WB),
 )
 
+private val ADVANCED_SETTINGS = listOf(
+    Setting("Drive mode", Eos.PROP_DRIVE_MODE),
+    Setting("Metering mode", Eos.PROP_METERING),
+    Setting("AF area", Eos.PROP_AF_METHOD),
+)
+
 /** Live view over Wi-Fi, with the shutter and the camera's settings. "Simple" shows the handful most people touch; "Advanced" adds the rest. */
 @Composable
 fun LiveScreen(onClose: () -> Unit) {
@@ -198,6 +204,14 @@ private fun Connected(ui: LiveController.UiState, advanced: Boolean, onAdvanced:
     }
 
     if (advanced) {
+        Card(Modifier.fillMaxWidth()) {
+            Column {
+                ADVANCED_SETTINGS.forEach { setting ->
+                    val value = ui.props[setting.prop]
+                    SettingRow(setting.title, value?.let { EosValues.label(setting.prop, it) } ?: "—", enabled = ui.available[setting.prop].orEmpty().size > 1) { onPick(setting) }
+                }
+            }
+        }
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

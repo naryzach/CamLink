@@ -70,7 +70,11 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.play.services.location)
+    implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.jsch)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.sshd.sftp)
+    testImplementation(libs.slf4j.nop)
 }
