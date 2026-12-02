@@ -98,7 +98,13 @@ fun CamLinkRoot() {
         ) {
             when (tab) {
                 Tab.Home -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    HomeTab(p, onOpenSettings = { tab = Tab.Settings }, onOpenLive = { liveOpen = true })
+                    HomeTab(
+                        p = p,
+                        onOpenSettings = { tab = Tab.Settings },
+                        onOpenLive = { liveOpen = true },
+                        onOpenPhotos = { tab = Tab.Photos },
+                        onOpenSync = { tab = Tab.Sync },
+                    )
                 }
                 Tab.Photos -> PhotosTab()
                 Tab.Sync -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {

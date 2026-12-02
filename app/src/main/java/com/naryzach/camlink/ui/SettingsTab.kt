@@ -3,15 +3,16 @@ package com.naryzach.camlink.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,54 +21,85 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.BuildConfig
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.Settings
+import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.link.CameraPairing
 import com.naryzach.camlink.link.LinkBus
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
-/** One scrolling page with everything showing (no collapsed sections), grouped by what it is about. */
+private val RAW_DOWNLOAD_MODES = listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "Both")
+
+/** Cleanly organized Settings: Camera, Downloads, GPS, Clock, Setup, Direct Wi-Fi, and Diagnostics. */
 @Composable
 fun SettingsTab(p: PermissionActions) {
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     val status by LinkBus.status.collectAsStateWithLifecycle()
+    val wifiHub by CameraWifiHub.state.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var confirmForget by remember { mutableStateOf(false) }
 
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Settings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            "Settings",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+        )
 
         Section("Camera") {
             val camera = settings.camera
             if (camera == null) {
-                Text("No camera paired.", style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = p.pairCamera) { Text("Pair a camera") }
+                Text("No camera paired over Bluetooth.", style = MaterialTheme.typography.bodyMedium)
+                TextButton(onClick = p.pairCamera) { Text("Pair a camera", maxLines = 1) }
             } else {
-                Text(camera.name, style = MaterialTheme.typography.bodyLarge)
-                Text(camera.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Row {
-                    TextButton(onClick = p.pairCamera) { Text("Pair a different camera") }
-                    TextButton(onClick = { confirmForget = true }) { Text("Forget") }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(camera.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(camera.address, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = p.pairCamera) { Text("Pair different", maxLines = 1) }
+                    TextButton(onClick = { confirmForget = true }) { Text("Forget", maxLines = 1) }
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Text("Default RAW (.CR3) download format", style = MaterialTheme.typography.labelLarge)
+            val rawIdx = RAW_DOWNLOAD_MODES.indexOfFirst { it.first == settings.downloadMode }.coerceAtLeast(0)
+            SegmentedBar(
+                options = RAW_DOWNLOAD_MODES.map { it.second },
+                selectedIndex = rawIdx,
+                onSelect = { idx -> CameraPrefs.update { it.copy(downloadMode = RAW_DOWNLOAD_MODES[idx].first) } },
+            )
         }
 
-        Section("Camera Wi-Fi") {
+        // Collapsible direct Wi-Fi fallback (no Bluetooth needed)
+        val directSummary = when {
+            settings.cameraIp.isNotBlank() -> "IP: ${settings.cameraIp}"
+            settings.wifiSsid.isNotBlank() -> "SSID: ${settings.wifiSsid}"
+            else -> "Optional — automatic via Bluetooth"
+        }
+        Collapsible(
+            title = "Direct Wi-Fi (no Bluetooth)",
+            summary = directSummary,
+            initiallyExpanded = settings.camera == null,
+        ) {
             Text(
-                "With Bluetooth paired, CamLink wakes and joins your camera's 5 GHz Wi-Fi automatically (exclude CamLink from any VPN such as Tailscale split tunneling). " +
-                    "To connect from scratch without Bluetooth, open \"Connect to smartphone\" on the camera and enter its Wi-Fi name and password below.",
+                "With Bluetooth paired, CamLink wakes 5 GHz Wi-Fi automatically (exclude CamLink from Tailscale split tunneling). " +
+                    "To connect from scratch without Bluetooth, open \"Connect to smartphone\" on the camera and enter its Wi-Fi name and password here.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             OutlinedTextField(
                 value = settings.wifiSsid,
                 onValueChange = { v -> CameraPrefs.update { it.copy(wifiSsid = v.trim()) } },
-                label = { Text("Direct Wi-Fi network name / SSID (optional)") },
+                label = { Text("Camera Wi-Fi SSID") },
                 placeholder = { Text("EOSR6m2-...") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -75,50 +107,39 @@ fun SettingsTab(p: PermissionActions) {
             OutlinedTextField(
                 value = settings.wifiPass,
                 onValueChange = { v -> CameraPrefs.update { it.copy(wifiPass = v) } },
-                label = { Text("Direct Wi-Fi password (optional)") },
+                label = { Text("Camera Wi-Fi password") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
                 value = settings.cameraIp,
                 onValueChange = { v -> CameraPrefs.update { it.copy(cameraIp = v.trim()) } },
-                label = { Text("Camera IP address (optional)") },
+                label = { Text("Manual camera IP (optional)") },
                 placeholder = { Text("192.168.1.2") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Text("Default RAW (.CR3) download format", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "JPEG + RAW").forEach { (key, label) ->
-                    FilterChip(
-                        selected = settings.downloadMode == key,
-                        onClick = { CameraPrefs.update { it.copy(downloadMode = key) } },
-                        label = { Text(label) },
-                    )
-                }
-            }
         }
 
         Section("GPS") {
             Text("Send position every", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Settings.INTERVALS.forEach { seconds ->
-                    FilterChip(
-                        selected = settings.intervalSec == seconds,
-                        onClick = { CameraPrefs.update { it.copy(intervalSec = seconds) } },
-                        label = { Text("$seconds s") },
-                    )
-                }
-            }
+            val intIdx = Settings.INTERVALS.indexOf(settings.intervalSec).coerceAtLeast(0)
+            SegmentedBar(
+                options = Settings.INTERVALS.map { "${it}s" },
+                selectedIndex = intIdx,
+                onSelect = { idx -> CameraPrefs.update { it.copy(intervalSec = Settings.INTERVALS[idx]) } },
+            )
             Text("Accuracy", style = MaterialTheme.typography.labelLarge)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = settings.precise, onClick = { CameraPrefs.update { it.copy(precise = true) } }, label = { Text("Precise") })
-                FilterChip(selected = !settings.precise, onClick = { CameraPrefs.update { it.copy(precise = false) } }, label = { Text("Balanced (less battery)") })
-            }
+            SegmentedBar(
+                options = listOf("Precise (GPS)", "Balanced"),
+                selectedIndex = if (settings.precise) 0 else 1,
+                onSelect = { idx -> CameraPrefs.update { it.copy(precise = idx == 0) } },
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             SwitchRow(
                 "Buzz when GPS connects",
-                "A short double buzz when GPS reaches the camera again after it was asleep or off.",
+                "Short double buzz when GPS reconnects after the camera wakes up.",
                 settings.buzz,
             ) { on -> CameraPrefs.update { it.copy(buzz = on) } }
         }
@@ -130,29 +151,33 @@ fun SettingsTab(p: PermissionActions) {
                 style = MaterialTheme.typography.bodyMedium,
             )
             SwitchRow(
-                "Keep the camera's clock in sync",
-                "Sets the camera's clock automatically whenever Live View connects, and includes exact UTC time in every GPS fix.",
+                "Auto-sync camera clock",
+                "Sets the camera's clock automatically whenever Wi-Fi connects, and includes UTC time in every GPS fix.",
                 settings.autoTime,
             ) { on -> CameraPrefs.update { it.copy(autoTime = on) } }
-            Text(
-                "Some Canon cameras also have their own \"Auto time setting\" for a connected phone; turn it on in the camera's menu if you find it.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
 
-        Section("Setup and battery") {
+        Section("Setup & permissions") {
             SetupRows(p)
         }
 
+        // Diagnostics (moved out of Live View!)
+        Text(
+            "Diagnostics",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+        )
         LogCard(status.log)
+        CameraDiagnosticsCard(wifiHub.props)
 
         Text(
             "CamLink ${BuildConfig.VERSION_NAME}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp),
+            modifier = Modifier.padding(start = 4.dp, top = 4.dp, bottom = 8.dp),
         )
+        Spacer(Modifier.height(4.dp))
     }
 
     if (confirmForget) {

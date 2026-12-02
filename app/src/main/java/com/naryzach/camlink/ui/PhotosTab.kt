@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -25,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Photo
@@ -33,14 +35,13 @@ import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -78,17 +79,12 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private enum class PhotoSource(val label: String) {
-    Camera("On camera"),
-    Phone("On phone"),
-    Backed("Backed up"),
-}
-
 private val DATE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.US)
+private val RAW_MODES = listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "Both")
 
 @Composable
 fun PhotosTab() {
-    var source by rememberSaveable { mutableStateOf(PhotoSource.Camera) }
+    var tabIndex by rememberSaveable { mutableStateOf(0) }
     val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
     val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
     val backedUpPhotos = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp } }
@@ -99,32 +95,35 @@ fun PhotosTab() {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("Photos", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(selected = source == PhotoSource.Camera, onClick = { source = PhotoSource.Camera }, label = { Text("On camera") })
-            FilterChip(
-                selected = source == PhotoSource.Phone,
-                onClick = { source = PhotoSource.Phone },
-                label = { Text(if (onPhonePhotos.isEmpty()) "On phone" else "On phone (${onPhonePhotos.size})") },
-            )
-            FilterChip(
-                selected = source == PhotoSource.Backed,
-                onClick = { source = PhotoSource.Backed },
-                label = { Text(if (backedUpPhotos.isEmpty()) "Backed up" else "Backed up (${backedUpPhotos.size})") },
-            )
-        }
+        Text(
+            "Photos",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+        )
 
-        when (source) {
-            PhotoSource.Camera -> CameraPhotosSection(savedPhotos)
-            PhotoSource.Phone -> SavedPhotosGrid(
+        // Equal-width segmented selector: never overflows or wraps!
+        SegmentedBar(
+            options = listOf(
+                "Camera",
+                if (onPhonePhotos.isEmpty()) "Phone" else "Phone (${onPhonePhotos.size})",
+                if (backedUpPhotos.isEmpty()) "Backed up" else "Backed (${backedUpPhotos.size})",
+            ),
+            selectedIndex = tabIndex,
+            onSelect = { tabIndex = it },
+        )
+
+        when (tabIndex) {
+            0 -> CameraPhotosSection(savedPhotos)
+            1 -> SavedPhotosGrid(
                 photos = onPhonePhotos,
-                emptyTitle = "No photos downloaded yet",
-                emptyHint = "Connect on the \"On camera\" tab to browse your memory cards and download JPEGs, original RAW (.CR3) files, or both.",
+                emptyTitle = "No photos on phone yet",
+                emptyHint = "Connect on the Camera tab to browse your SD cards and download JPEGs, original RAW (.CR3) files, or both.",
             )
-            PhotoSource.Backed -> SavedPhotosGrid(
+            else -> SavedPhotosGrid(
                 photos = backedUpPhotos,
                 emptyTitle = "Nothing backed up yet",
-                emptyHint = "Configure your SFTP server on the Sync tab to automatically back up full-quality shots as you shoot, or back up your entire card.",
+                emptyHint = "Set up your SFTP server on the Sync tab to automatically back up full-quality shots as you shoot or back up your entire card.",
             )
         }
     }
@@ -141,92 +140,130 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     val downloadedNames = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone }.map { it.sourceFilename }.toSet() }
     val backedUpNames = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp }.map { it.sourceFilename }.toSet() }
 
-    // Always-visible RAW download format selector (before AND during camera connection)
+    // Clean, always-visible RAW format bar
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("RAW download:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "JPEG + RAW").forEach { (key, label) ->
-            FilterChip(
-                selected = settings.downloadMode == key,
-                onClick = { CameraPrefs.update { it.copy(downloadMode = key) } },
-                label = { Text(label) },
-            )
-        }
+        Text("RAW as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        val modeIdx = RAW_MODES.indexOfFirst { it.first == settings.downloadMode }.coerceAtLeast(0)
+        SegmentedBar(
+            options = RAW_MODES.map { it.second },
+            selectedIndex = modeIdx,
+            onSelect = { idx -> CameraPrefs.update { it.copy(downloadMode = RAW_MODES[idx].first) } },
+            modifier = Modifier.weight(1f),
+        )
     }
 
     when (ui.phase) {
         PhotosController.Phase.Idle -> {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Browse your camera's cards", style = MaterialTheme.typography.titleMedium)
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("Browse your camera's cards", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Connects automatically over 5 GHz Wi-Fi (or direct Wi-Fi from Settings), lists your SD cards, and downloads JPEGs, original RAW (.CR3) files, or both.",
+                        "Connects automatically over 5 GHz Wi-Fi (or direct Wi-Fi from Settings) to browse SD1/SD2 and download JPEGs, original RAW (.CR3) files, or both.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Button(onClick = { PhotosController.connect(context) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Connect to camera Wi-Fi")
+                    Button(
+                        onClick = { PhotosController.connect(context) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("Connect to camera Wi-Fi", maxLines = 1)
                     }
                 }
             }
         }
         PhotosController.Phase.Connecting -> {
-            Card(Modifier.fillMaxWidth()) {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Column(Modifier.weight(1f)) {
-                        Text(ui.message.ifEmpty { "Connecting…" }, style = MaterialTheme.typography.bodyMedium)
-                    }
-                    TextButton(onClick = { PhotosController.disconnect() }) { Text("Cancel") }
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Text(ui.message.ifEmpty { "Connecting…" }, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { PhotosController.disconnect() }) { Text("Cancel", maxLines = 1) }
                 }
             }
         }
         PhotosController.Phase.Failed -> {
-            Card(Modifier.fillMaxWidth()) {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Could not connect", style = MaterialTheme.typography.titleMedium)
+                    Text("Could not connect", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(ui.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { PhotosController.retry(context) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Try again")
+                    Button(
+                        onClick = { PhotosController.retry(context) },
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text("Try again", maxLines = 1)
                     }
                 }
             }
         }
         PhotosController.Phase.Ready -> {
-            // Card selector + disconnect/refresh controls
+            // Card selector + compact icon controls (never clips!)
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ui.storages.forEach { card ->
-                    FilterChip(
-                        selected = card.id == ui.selectedStorageId,
-                        onClick = {
+                if (ui.storages.size > 1) {
+                    val cardIdx = ui.storages.indexOfFirst { it.id == ui.selectedStorageId }.coerceAtLeast(0)
+                    SegmentedBar(
+                        options = ui.storages.map { it.label },
+                        selectedIndex = cardIdx,
+                        onSelect = { idx ->
                             selectedHandles = emptySet()
-                            PhotosController.selectStorage(card.id)
+                            PhotosController.selectStorage(ui.storages[idx].id)
                         },
-                        label = { Text(card.label) },
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Text(
+                        ui.storages.firstOrNull()?.label ?: "Card",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
                     )
                 }
-                Box(Modifier.weight(1f))
-                IconButton(onClick = { PhotosController.refresh() }, enabled = ui.download == null) {
+                IconButton(onClick = { PhotosController.refresh() }, enabled = ui.download == null, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                 }
-                OutlinedButton(onClick = { selectedHandles = emptySet(); PhotosController.disconnect() }, enabled = ui.download == null) {
-                    Text("Done")
+                IconButton(
+                    onClick = { selectedHandles = emptySet(); PhotosController.disconnect() },
+                    enabled = ui.download == null,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Disconnect")
                 }
             }
 
             // Download progress or status notice
             ui.download?.let { dl ->
-                Card(Modifier.fillMaxWidth()) {
+                Card(
+                    Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                ) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         val pct = if (dl.bytesTotal > 0) ((dl.bytesDone * 100) / dl.bytesTotal).toInt().coerceIn(0, 100) else 0
-                        Text("Downloading ${dl.index}/${dl.total}: ${dl.currentName} ($pct%)", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Downloading ${dl.index}/${dl.total}: ${dl.currentName} ($pct%)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         LinearProgressIndicator(
                             progress = { if (dl.bytesTotal > 0) (dl.bytesDone.toFloat() / dl.bytesTotal).coerceIn(0f, 1f) else 0f },
                             modifier = Modifier.fillMaxWidth(),
@@ -235,7 +272,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 }
             }
             if (ui.notice.isNotEmpty()) {
-                Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 2)
             }
 
             // Selection action bar
@@ -245,28 +282,31 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    if (selectedHandles.isEmpty()) "${ui.items.size} photos" else "${selectedHandles.size} selected",
+                    if (selectedHandles.isEmpty()) "${ui.items.size} items" else "${selectedHandles.size} selected",
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier.weight(1f),
+                    maxLines = 1,
                 )
                 if (selectedHandles.isNotEmpty()) {
-                    TextButton(onClick = { selectedHandles = emptySet() }) { Text("Clear") }
+                    TextButton(onClick = { selectedHandles = emptySet() }) { Text("Clear", maxLines = 1) }
                     Button(
                         enabled = ui.download == null,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         onClick = {
                             val chosen = ui.items.filter { it.handle in selectedHandles }
                             PhotosController.download(context, chosen, settings.downloadMode)
                             selectedHandles = emptySet()
                         },
                     ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text(" Download")
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(" Download", maxLines = 1)
                     }
                 } else if (ui.items.isNotEmpty()) {
                     FilledTonalButton(
                         enabled = ui.download == null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         onClick = { selectedHandles = ui.items.take(10).map { it.handle }.toSet() },
-                    ) { Text("Select 10") }
+                    ) { Text("Select 10", maxLines = 1) }
                 }
             }
 
@@ -340,9 +380,9 @@ private fun CameraPhotoTile(
     Box(
         Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .then(if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp)) else Modifier)
+            .then(if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp)) else Modifier)
             .clickable(onClick = onClick),
     ) {
         if (bmp != null) {
@@ -352,11 +392,10 @@ private fun CameraPhotoTile(
                 if (item.kind == MediaKind.Video) Icons.Filled.Videocam else Icons.Filled.Photo,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier.align(Alignment.Center).size(28.dp),
+                modifier = Modifier.align(Alignment.Center).size(26.dp),
             )
         }
 
-        // Format badge bottom-left
         Text(
             item.kind.badge,
             color = Color.White,
@@ -365,11 +404,10 @@ private fun CameraPhotoTile(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(4.dp)
-                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
                 .padding(horizontal = 4.dp, vertical = 1.dp),
         )
 
-        // Selection circle top-left
         Box(
             Modifier
                 .align(Alignment.TopStart)
@@ -385,7 +423,6 @@ private fun CameraPhotoTile(
             }
         }
 
-        // Downloaded / Backed-up badges top-right
         if (backedUp || downloaded) {
             Icon(
                 if (backedUp) Icons.Filled.CloudDone else Icons.Filled.CheckCircle,
@@ -395,7 +432,7 @@ private fun CameraPhotoTile(
                     .align(Alignment.TopEnd)
                     .padding(4.dp)
                     .size(18.dp)
-                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
                     .padding(2.dp),
             )
         }
@@ -425,34 +462,35 @@ private fun CameraPhotoDialog(
                     Image(
                         bitmap = bmp!!,
                         contentDescription = item.filename,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(3f / 2f).clip(RoundedCornerShape(8.dp)),
+                        modifier = Modifier.fillMaxWidth().aspectRatio(3f / 2f).clip(RoundedCornerShape(10.dp)),
                         contentScale = ContentScale.Crop,
                     )
                 }
-                Text("${item.kind.badge} · ${formatSize(item.sizeBytes)} · $whenText", style = MaterialTheme.typography.bodyMedium)
+                Text("${item.kind.badge} · ${formatSize(item.sizeBytes)} · $whenText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (item.kind == MediaKind.Raw) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { onDownload("jpeg") }, enabled = !busy, modifier = Modifier.weight(1f)) {
-                            Text("JPEG")
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = { onDownload("jpeg") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("JPEG", maxLines = 1)
                         }
-                        FilledTonalButton(onClick = { onDownload("raw") }, enabled = !busy, modifier = Modifier.weight(1f)) {
-                            Text("RAW (.CR3)")
+                        FilledTonalButton(onClick = { onDownload("raw") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text("RAW", maxLines = 1)
                         }
+                    }
+                    Button(onClick = { onDownload("both") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                        Text("Download JPEG + RAW", maxLines = 1)
                     }
                 }
             }
         },
         confirmButton = {
-            if (item.kind == MediaKind.Raw) {
-                Button(onClick = { onDownload("both") }, enabled = !busy) { Text("JPEG + RAW") }
-            } else {
-                Button(onClick = { onDownload(downloadMode) }, enabled = !busy) { Text("Download (${item.kind.badge})") }
+            if (item.kind != MediaKind.Raw) {
+                Button(onClick = { onDownload(downloadMode) }, enabled = !busy) { Text("Download", maxLines = 1) }
             }
         },
         dismissButton = {
             Row {
-                TextButton(onClick = onSelect) { Text("Select") }
-                TextButton(onClick = onDismiss) { Text("Close") }
+                TextButton(onClick = onSelect) { Text("Select", maxLines = 1) }
+                TextButton(onClick = onDismiss) { Text("Close", maxLines = 1) }
             }
         },
     )
@@ -462,9 +500,13 @@ private fun CameraPhotoDialog(
 private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyHint: String) {
     val context = LocalContext.current
     if (photos.isEmpty()) {
-        Card(Modifier.fillMaxWidth()) {
+        Card(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(emptyTitle, style = MaterialTheme.typography.titleMedium)
+                Text(emptyTitle, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(emptyHint, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -482,9 +524,9 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
             Box(
                 Modifier
                     .aspectRatio(1f)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .clickable {
+                    .clickable(enabled = photo.contentUri.isNotEmpty()) {
                         runCatching {
                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(Uri.parse(photo.contentUri), photo.mimeType)
@@ -510,7 +552,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(4.dp)
-                        .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
+                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
                         .padding(horizontal = 4.dp, vertical = 1.dp),
                 )
                 if (photo.isBackedUp) {
@@ -522,7 +564,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                             .align(Alignment.TopEnd)
                             .padding(4.dp)
                             .size(18.dp)
-                            .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                            .background(Color.Black.copy(alpha = 0.6f), CircleShape)
                             .padding(2.dp),
                     )
                 }

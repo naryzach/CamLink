@@ -1,23 +1,32 @@
 package com.naryzach.camlink.ui
 
-import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -30,13 +39,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.Settings
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.link.GeoText
@@ -48,107 +61,168 @@ import com.naryzach.camlink.sync.AutoBackupController
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.delay
 
-/** The first tab: is the camera connected, is GPS flowing, pause/resume, and a nudge to finish setup. */
+/** Clean dashboard: camera connection & GPS hero card, quick actions, and live shooting toggles. */
 @Composable
-fun HomeTab(p: PermissionActions, onOpenSettings: () -> Unit, onOpenLive: () -> Unit) {
+fun HomeTab(
+    p: PermissionActions,
+    onOpenSettings: () -> Unit,
+    onOpenLive: () -> Unit,
+    onOpenPhotos: () -> Unit,
+    onOpenSync: () -> Unit,
+) {
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     val status by LinkBus.status.collectAsStateWithLifecycle()
     val wifiHub by CameraWifiHub.state.collectAsStateWithLifecycle()
     val syncConfig by SyncPrefs.config.collectAsStateWithLifecycle()
     val autoUi by AutoBackupController.ui.collectAsStateWithLifecycle()
+    val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val now = rememberNow()
 
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("CamLink", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.padding(start = 4.dp, top = 4.dp))
+    val wifiActive = wifiHub.phase == CameraWifiHub.PhaseState.Connected
+    val backedUpCount = remember(savedPhotos) { savedPhotos.count { it.isBackedUp } }
 
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "CamLink",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).padding(start = 4.dp, top = 4.dp),
+            )
+            if (wifiActive) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(Icons.Filled.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(14.dp))
+                    Text("5 GHz Wi-Fi", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, maxLines = 1)
+                }
+            }
+        }
+
+        // Hero camera & GPS status card
         StatusCard(settings, status.phase, status.detail, status.lastSent, status.sentCount, now)
+
+        // Two-column quick actions: Live View & Photos
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ActionTile(
+                icon = Icons.Filled.Videocam,
+                title = "Live View",
+                subtitle = if (wifiActive) "Ready instantly" else "Monitor & controls",
+                highlighted = true,
+                onClick = onOpenLive,
+                modifier = Modifier.weight(1f),
+            )
+            ActionTile(
+                icon = Icons.Filled.PhotoLibrary,
+                title = "Photos",
+                subtitle = if (backedUpCount > 0) "$backedUpCount backed up" else "Browse & download",
+                highlighted = false,
+                onClick = onOpenPhotos,
+                modifier = Modifier.weight(1f),
+            )
+        }
 
         if (settings.camera == null) {
             PairCard(onPair = p.pairCamera)
         } else {
-            LinkCard(settings, onKeepOn = p.setKeepOn)
-        }
-
-        Card(Modifier.fillMaxWidth()) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Live view and settings", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        if (wifiHub.phase == CameraWifiHub.PhaseState.Connected)
-                            "Camera Wi-Fi active (${wifiHub.model}) — opens instantly."
-                        else
-                            "Over 5 GHz Wi-Fi: see what the camera sees, change ISO, aperture, shutter, drive & AF, take photos and sync clock.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (wifiHub.phase == CameraWifiHub.PhaseState.Connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                FilledTonalButton(onClick = onOpenLive, modifier = Modifier.padding(start = 12.dp)) { Text("Open") }
-            }
-        }
-
-        if (syncConfig.isConfigured) {
-            Card(Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Auto-backup while shooting", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            if (syncConfig.autoBackupWhileShooting)
-                                autoUi.statusMessage.ifEmpty { "Pulling full-quality originals to ${syncConfig.host} (${autoUi.sessionCount} this session)" }
-                            else
-                                "Off · Turn on to back up every shot in full quality (RAW/JPEG) as you shoot.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (syncConfig.autoBackupWhileShooting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            Section("Shooting & background") {
+                SwitchRow(
+                    "Keep GPS on",
+                    "Auto-connects when the camera wakes and geotags every shot.",
+                    settings.keepOn,
+                    onChange = p.setKeepOn,
+                )
+                if (settings.keepOn) {
+                    if (settings.paused) {
+                        Button(
+                            onClick = { LinkService.send(context, LinkService.ACTION_RESUME) },
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                        ) { Text("Resume Bluetooth & GPS", maxLines = 1) }
+                    } else {
+                        OutlinedButton(
+                            onClick = { LinkService.send(context, LinkService.ACTION_PAUSE) },
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                        ) { Text("Pause (let camera sleep)", maxLines = 1) }
                     }
-                    Switch(
-                        checked = syncConfig.autoBackupWhileShooting,
-                        onCheckedChange = { AutoBackupController.setLiveAutoBackup(context, it) },
-                        modifier = Modifier.padding(start = 12.dp),
-                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                if (syncConfig.isConfigured) {
+                    SwitchRow(
+                        "Auto-backup while shooting",
+                        if (syncConfig.autoBackupWhileShooting)
+                            autoUi.statusMessage.ifEmpty { "Backing up full-quality originals to ${syncConfig.host}" }
+                        else
+                            "Pulls every full-quality shot to ${syncConfig.host} as you shoot.",
+                        syncConfig.autoBackupWhileShooting,
+                    ) { AutoBackupController.setLiveAutoBackup(context, it) }
+                } else {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenSync),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Icon(Icons.Filled.CloudSync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text("Set up full-quality auto-backup", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            Text("Back up RAW/JPEG shots to your SFTP server as you shoot.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = onOpenSync) { Text("Set up", maxLines = 1) }
+                    }
                 }
             }
         }
 
         if (!p.state.complete) {
-            Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
-                Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+            ) {
+                Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Finish setup (${p.state.doneCount} of ${PermState.TOTAL}) so GPS keeps working with the screen off.",
+                        "Finish setup (${p.state.doneCount}/${PermState.TOTAL}) for background GPS.",
                         style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = onOpenSettings) { Text("Open") }
+                    TextButton(onClick = onOpenSettings) { Text("Open", maxLines = 1) }
                 }
             }
         }
+        Spacer(Modifier.height(8.dp))
     }
 }
 
 @Composable
-private fun LinkCard(settings: Settings, onKeepOn: (Boolean) -> Unit) {
-    val context = LocalContext.current
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Keep GPS on", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Connects when the camera turns on and shares this phone's position while connected.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(checked = settings.keepOn, onCheckedChange = onKeepOn, modifier = Modifier.padding(start = 12.dp))
-            }
-            if (settings.keepOn) {
-                if (settings.paused) {
-                    Button(onClick = { LinkService.send(context, LinkService.ACTION_RESUME) }, modifier = Modifier.fillMaxWidth()) { Text("Resume") }
-                } else {
-                    OutlinedButton(onClick = { LinkService.send(context, LinkService.ACTION_PAUSE) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Pause (let the camera sleep)")
-                    }
-                }
+private fun ActionTile(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val bg = if (highlighted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
+    val fg = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val sub = if (highlighted) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant
+    Card(
+        modifier.clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = bg),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(26.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = sub, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -159,7 +233,6 @@ private fun rememberNow(): Long {
     var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(lifecycle) {
-        // tick once a second, only while the screen is showing
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 now = SystemClock.elapsedRealtime()
@@ -174,23 +247,28 @@ private fun rememberNow(): Long {
 private fun StatusCard(settings: Settings, phase: Phase, detail: String, lastSent: SentFix?, sentCount: Int, now: Long) {
     val shownPhase = if (settings.camera == null) Phase.NoCamera else phase
     val shownDetail = if (settings.camera == null) Phase.NoCamera.hint else detail
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)) {
+    Card(
+        Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+    ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(12.dp).clip(CircleShape).background(dotColor(shownPhase)))
-                Text(shownPhase.title, style = MaterialTheme.typography.titleLarge)
+                Box(Modifier.size(11.dp).clip(CircleShape).background(dotColor(shownPhase)))
+                Text(shownPhase.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            settings.camera?.let {
+                Text(it.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             }
             if (shownDetail.isNotEmpty()) {
                 Text(shownDetail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            settings.camera?.let {
-                Text(it.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
             if (lastSent != null && settings.camera != null && shownPhase != Phase.Paused) {
-                Text(GeoText.position(lastSent.latitude, lastSent.longitude), style = MaterialTheme.typography.bodyLarge)
+                Spacer(Modifier.height(2.dp))
+                Text(GeoText.position(lastSent.latitude, lastSent.longitude), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 val accuracy = lastSent.accuracyM?.let { " · ±${it.toInt()} m" }.orEmpty()
                 Text(
-                    "${lastSent.altitudeM.toInt()} m$accuracy · sent ${GeoText.ago(now - lastSent.atElapsedMs)} · $sentCount sent",
+                    "${lastSent.altitudeM.toInt()} m$accuracy · ${GeoText.ago(now - lastSent.atElapsedMs)} · $sentCount sent",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -210,17 +288,16 @@ private fun dotColor(phase: Phase): Color = when (phase) {
 
 @Composable
 private fun PairCard(onPair: () -> Unit) {
-    Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Pair your camera", style = MaterialTheme.typography.titleMedium)
-            Text(
-                "1. On the camera, open the Bluetooth pairing screen (Menu, Wireless communication settings, Bluetooth settings, Pairing).\n" +
-                    "2. Close Camera Connect on this phone if it is running.\n" +
-                    "3. Tap the button, pick your camera, then press OK when the camera asks.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            FilledTonalButton(onClick = onPair, modifier = Modifier.fillMaxWidth()) { Text("Pair camera") }
+    Section("Pair your camera") {
+        Text(
+            "1. On the camera, open Menu → Wireless → Bluetooth settings → Pairing.\n" +
+                "2. Close Canon Camera Connect if it is open.\n" +
+                "3. Tap Pair camera below, pick your camera, and press OK on the camera.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FilledTonalButton(onClick = onPair, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+            Text("Pair camera", maxLines = 1)
         }
     }
 }

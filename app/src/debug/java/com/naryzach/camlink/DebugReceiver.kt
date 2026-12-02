@@ -29,6 +29,70 @@ class DebugReceiver : BroadcastReceiver() {
             "initpath" -> CameraPrefs.update { it.copy(initPath = intent.getStringExtra("value") != "off") }
             // drive the camera's Wi-Fi hand-off by hand: --es action ap|start|startwpa3|stop
             "wifiop" -> LinkBus.send(CameraCommand.DebugWifi(intent.getStringExtra("action") ?: return))
+            "hubprobe" -> {
+                val app = context.applicationContext
+                com.naryzach.camlink.eos.CameraWifiHub.acquire(app, com.naryzach.camlink.eos.CameraWifiHub.Consumer.LiveView, autoStartLiveView = true)
+                com.naryzach.camlink.eos.CameraWifiHub.enqueue { cam ->
+                    val sb = StringBuilder()
+                    sb.appendLine("MODEL=${cam.model}")
+                    if (!cam.liveViewOn) cam.startLiveView()
+                    Thread.sleep(400)
+                    cam.pollEvents()
+                    val rawLv = cam.liveViewRaw()
+                    sb.appendLine("LV_RAW_LEN=${rawLv?.size ?: 0}")
+                    if (rawLv != null && rawLv.size >= 8) {
+                        val b = java.nio.ByteBuffer.wrap(rawLv).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        var off = 0
+                        while (off + 8 <= rawLv.size) {
+                            val sz = b.getInt(off)
+                            val tag = b.getInt(off + 4)
+                            if (sz < 8 || off + sz > rawLv.size) break
+                            if (tag == 1) {
+                                sb.appendLine("LV_TLV tag=0x01 sz=$sz (JPEG)")
+                            } else {
+                                val ints = (off + 8 until minOf(off + sz, off + 64) step 4)
+                                    .filter { it + 4 <= off + sz }
+                                    .map { b.getInt(it) }
+                                sb.appendLine("LV_TLV tag=0x%02x sz=%d ints=%s".format(tag, sz, ints.joinToString(",") { "0x%x".format(it) }))
+                            }
+                            off += sz
+                        }
+                    }
+                    val pMap = cam.props.value
+                    val aMap = cam.available.value
+                    sb.appendLine("PROPS_COUNT=${pMap.size} AVAIL_COUNT=${aMap.size}")
+                    for (k in (pMap.keys + aMap.keys).sorted()) {
+                        val v = pMap[k]
+                        val av = aMap[k].orEmpty()
+                        sb.appendLine(
+                            "PROP 0x%04X val=%s avail[%d]=%s".format(
+                                k,
+                                v?.let { "0x%x".format(it) } ?: "-",
+                                av.size,
+                                av.joinToString(",") { "0x%x".format(it) },
+                            ),
+                        )
+                    }
+                    // Probe TouchAfPosition (0x915B), ZoomPosition (0x9159), DoAf (0x9154), AfCancel (0x9160), DriveLens (0x9155)
+                    val rTouch3 = cam.rawOp(0x915B, 3, 3000, 2000)
+                    val rTouch1 = cam.rawOp(0x915B, 1, 3000, 2000)
+                    val rZoomPos = cam.rawOp(0x9159, 2500, 1500)
+                    val rDoAf = cam.rawOp(0x9154)
+                    Thread.sleep(350)
+                    val rAfCancel = cam.rawOp(0x9160)
+                    val rHalfOn = cam.rawOp(0x9128, 1, 0)
+                    Thread.sleep(250)
+                    val rHalfOff = cam.rawOp(0x9129, 1)
+                    val rDrive = cam.rawOp(0x9155, 0x0001)
+                    sb.appendLine(
+                        "AF_PROBE touch3=0x%04x touch1=0x%04x zoomPos=0x%04x doAf=0x%04x afCancel=0x%04x halfOn=0x%04x halfOff=0x%04x drive=0x%04x"
+                            .format(rTouch3, rTouch1, rZoomPos, rDoAf, rAfCancel, rHalfOn, rHalfOff, rDrive),
+                    )
+                    java.io.File(app.filesDir, "props_probe.txt").writeText(sb.toString())
+                    LinkBus.log("hubprobe: wrote ${sb.length} chars")
+                    com.naryzach.camlink.eos.CameraWifiHub.release(com.naryzach.camlink.eos.CameraWifiHub.Consumer.LiveView)
+                }
+            }
             // research: set the camera's Wi-Fi name/password without typing on the phone, then run the Wi-Fi test
             "wifi" -> CameraPrefs.update { it.copy(wifiSsid = intent.getStringExtra("ssid") ?: it.wifiSsid, wifiPass = intent.getStringExtra("pass") ?: it.wifiPass) }
             "probe" -> com.naryzach.camlink.link.WifiProbe.start(context)

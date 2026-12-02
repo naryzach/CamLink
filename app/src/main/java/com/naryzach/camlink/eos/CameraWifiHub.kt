@@ -48,6 +48,10 @@ object CameraWifiHub {
         val model: String = "",
         val liveViewOn: Boolean = false,
         val frame: ImageBitmap? = null,
+        val coordWidth: Int = 6000,
+        val coordHeight: Int = 4000,
+        val histogram: FloatArray? = null,
+        val zoomLevel: Int = 1,
         val props: Map<Int, Int> = emptyMap(),
         val available: Map<Int, List<Int>> = emptyMap(),
         val shots: Int = 0,
@@ -164,6 +168,10 @@ object CameraWifiHub {
 
     fun clearLowPriority() {
         lowPriority.clear()
+    }
+
+    fun setZoomLevel(level: Int) {
+        _state.update { it.copy(zoomLevel = level) }
     }
 
     fun publishProps(camera: EosCamera) {
@@ -382,9 +390,16 @@ object CameraWifiHub {
                 // 3. Stream Live View frame OR run one low-priority thumbnail task
                 if (camera.liveViewOn) {
                     didWork = true
-                    camera.liveViewFrame()?.let { jpeg ->
-                        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.let { bitmap ->
-                            _state.update { it.copy(frame = bitmap.asImageBitmap()) }
+                    camera.liveViewFrameData()?.let { lv ->
+                        BitmapFactory.decodeByteArray(lv.jpeg, 0, lv.jpeg.size)?.let { bitmap ->
+                            _state.update {
+                                it.copy(
+                                    frame = bitmap.asImageBitmap(),
+                                    coordWidth = lv.coordWidth,
+                                    coordHeight = lv.coordHeight,
+                                    histogram = lv.histogram ?: it.histogram,
+                                )
+                            }
                         }
                     } ?: delay(35)
                 } else {

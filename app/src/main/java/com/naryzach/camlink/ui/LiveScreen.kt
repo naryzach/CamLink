@@ -1,43 +1,62 @@
 package com.naryzach.camlink.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.GridOn
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,40 +65,101 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.eos.Eos
 import com.naryzach.camlink.eos.EosValues
 import com.naryzach.camlink.eos.LiveController
+import kotlinx.coroutines.delay
 
-private class Setting(val title: String, val prop: Int)
+private val StudioBg = Color(0xFF0E1014)
+private val StudioSurface = Color(0xFF181B22)
+private val StudioTile = Color(0xFF222630)
+private val StudioBorder = Color(0xFF2F3542)
+private val StudioAccent = Color(0xFFF5A623)
+private val StudioFocusOk = Color(0xFF34D399)
+private val StudioText = Color(0xFFF3F5F8)
+private val StudioMuted = Color(0xFF9AA3B2)
 
-private val SIMPLE = listOf(
-    Setting("ISO", Eos.PROP_ISO),
-    Setting("Aperture", Eos.PROP_AV),
-    Setting("Shutter speed", Eos.PROP_TV),
-    Setting("Exposure compensation", Eos.PROP_EXP_COMP),
-    Setting("White balance", Eos.PROP_WB),
+private data class CameraControl(val title: String, val prop: Int, val shortTitle: String = title)
+
+private enum class ProGroup(val label: String) {
+    Exposure("Exposure"),
+    Focus("Focus"),
+    Color("Color"),
+    Camera("Camera"),
+}
+
+private val SIMPLE_CONTROLS = listOf(
+    CameraControl("White Balance", Eos.PROP_WB),
+    CameraControl("Drive Mode", Eos.PROP_DRIVE_MODE),
+    CameraControl("AF Operation", Eos.PROP_FOCUS_MODE),
+    CameraControl("AF Area", Eos.PROP_AF_METHOD),
 )
 
-private val ADVANCED_SETTINGS = listOf(
-    Setting("Drive mode", Eos.PROP_DRIVE_MODE),
-    Setting("Metering mode", Eos.PROP_METERING),
-    Setting("AF area", Eos.PROP_AF_METHOD),
+private val EXPOSURE_CONTROLS = listOf(
+    CameraControl("Aperture", Eos.PROP_AV),
+    CameraControl("Shutter Speed", Eos.PROP_TV),
+    CameraControl("ISO", Eos.PROP_ISO),
+    CameraControl("Exposure Comp", Eos.PROP_EXP_COMP),
+    CameraControl("Metering", Eos.PROP_METERING),
+    CameraControl("AE Bracketing", Eos.PROP_AEB),
+    CameraControl("Flash Exp Comp", Eos.PROP_FLASH_EXP_COMP),
+    CameraControl("Auto Light Opt.", Eos.PROP_ALO_MODE),
+    CameraControl("High ISO NR", Eos.PROP_HIGH_ISO_NR),
 )
 
-/** Live view over Wi-Fi, with the shutter and the camera's settings. "Simple" shows the handful most people touch; "Advanced" adds the rest. */
+private val FOCUS_CONTROLS = listOf(
+    CameraControl("AF Operation", Eos.PROP_FOCUS_MODE),
+    CameraControl("AF Area", Eos.PROP_AF_METHOD),
+    CameraControl("Drive Mode", Eos.PROP_DRIVE_MODE),
+)
+
+private val COLOR_CONTROLS = listOf(
+    CameraControl("White Balance", Eos.PROP_WB),
+    CameraControl("Color Temp (K)", Eos.PROP_COLOR_TEMP),
+    CameraControl("Picture Style", Eos.PROP_PICTURE_STYLE),
+    CameraControl("WB Shift B↔A", Eos.PROP_WB_SHIFT_BA),
+    CameraControl("WB Shift M↔G", Eos.PROP_WB_SHIFT_MG),
+    CameraControl("WB Bracket B/A", Eos.PROP_WB_BRACKET_BA),
+    CameraControl("WB Bracket M/G", Eos.PROP_WB_BRACKET_MG),
+    CameraControl("Color Space", Eos.PROP_COLOR_SPACE),
+)
+
+private val CAMERA_CONTROLS = listOf(
+    CameraControl("Aspect Ratio", Eos.PROP_ASPECT_RATIO),
+    CameraControl("Save Target", Eos.PROP_CAPTURE_DEST),
+    CameraControl("Auto Power Off", Eos.PROP_AUTO_POWER_OFF),
+)
+
+/** Full-screen dark studio camera monitor with tap-to-focus, exposure strip, and overhauled Pro shooting controls. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LiveScreen(onClose: () -> Unit) {
     val ui by LiveController.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    var advanced by rememberSaveable { mutableStateOf(false) }
-    var picking by remember { mutableStateOf<Setting?>(null) }
+    var proMode by rememberSaveable { mutableStateOf(false) }
+    var proGroup by rememberSaveable { mutableStateOf(ProGroup.Exposure) }
+    var showGrid by rememberSaveable { mutableStateOf(true) }
+    var showHistogram by rememberSaveable { mutableStateOf(false) }
+    var picking by remember { mutableStateOf<CameraControl?>(null) }
 
     DisposableEffect(Unit) {
         LiveController.connect(context)
@@ -89,197 +169,754 @@ fun LiveScreen(onClose: () -> Unit) {
 
     Column(
         Modifier
+            .fillMaxSize()
+            .background(StudioBg)
             .statusBarsPadding()
-            .navigationBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .navigationBarsPadding(),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
-            Column(Modifier.weight(1f)) {
-                Text("Live view", style = MaterialTheme.typography.titleLarge)
-                if (ui.model.isNotEmpty()) Text(ui.model, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
+        // Compact Studio Top Bar
+        TopHudBar(
+            ui = ui,
+            proMode = proMode,
+            onTogglePro = { proMode = it },
+            onClose = onClose,
+        )
 
         when (ui.phase) {
-            LiveController.Phase.Idle, LiveController.Phase.Connecting -> StatusBlock(ui.message.ifEmpty { "Connecting…" }, busy = true)
-            LiveController.Phase.Failed -> {
-                StatusBlock(ui.message, busy = false)
-                Button(onClick = { LiveController.retry(context) }, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
-                Text(
-                    "When Bluetooth is connected, CamLink wakes and joins the camera's 5 GHz Wi-Fi automatically. " +
-                        "Without Bluetooth, you can enter your camera's Wi-Fi name & password under Settings → Camera Wi-Fi (from the camera's \"Connect to smartphone\" screen). " +
-                        "Make sure CamLink is excluded from any VPN (such as Tailscale split tunneling).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            LiveController.Phase.Idle, LiveController.Phase.Connecting -> {
+                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        CircularProgressIndicator(color = StudioAccent, strokeWidth = 3.dp)
+                        Text(
+                            ui.message.ifEmpty { "Connecting to camera…" },
+                            color = StudioText,
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                }
             }
-            LiveController.Phase.Connected -> Connected(ui, advanced, onAdvanced = { advanced = it }, onPick = { picking = it })
+
+            LiveController.Phase.Failed -> {
+                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(StudioSurface)
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text("Couldn't connect to camera", color = StudioText, style = MaterialTheme.typography.titleLarge)
+                        Text(ui.message, color = StudioMuted, style = MaterialTheme.typography.bodyMedium)
+                        Button(
+                            onClick = { LiveController.retry(context) },
+                            colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
+                            modifier = Modifier.fillMaxWidth().height(48.dp),
+                        ) { Text("Try again", fontWeight = FontWeight.SemiBold) }
+                        Text(
+                            "With Bluetooth connected, CamLink wakes 5 GHz Wi-Fi automatically. Without Bluetooth, enter your camera's Wi-Fi name & password under Settings → Camera Wi-Fi.",
+                            color = StudioMuted,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+
+            LiveController.Phase.Connected -> {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    // Interactive 3:2 Viewfinder with Tap-to-Focus, Grid, and Histogram
+                    ViewfinderCanvas(
+                        ui = ui,
+                        showGrid = showGrid,
+                        showHistogram = showHistogram,
+                    )
+
+                    // 4-slot Interactive Exposure Strip (Tv | Av | ISO | EV)
+                    ExposureStrip(ui = ui, onPick = { picking = it })
+
+                    // Balanced Action Dock (AF · Grid · [SHUTTER] · Hist · Zoom)
+                    ActionDock(
+                        ui = ui,
+                        showGrid = showGrid,
+                        showHistogram = showHistogram,
+                        onToggleGrid = { showGrid = !showGrid },
+                        onToggleHist = { showHistogram = !showHistogram },
+                    )
+
+                    if (ui.message.isNotEmpty()) {
+                        Text(
+                            ui.message,
+                            color = StudioAccent,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(horizontal = 4.dp),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (!proMode) {
+                        // Simple Mode: clean 2x2 quick tiles
+                        ControlGrid(SIMPLE_CONTROLS, ui, onPick = { picking = it })
+                    } else {
+                        // Pro Mode: 4-tab organized control deck
+                        ProCategoryBar(selected = proGroup, onSelect = { proGroup = it })
+
+                        when (proGroup) {
+                            ProGroup.Exposure -> ControlGrid(EXPOSURE_CONTROLS, ui, onPick = { picking = it })
+                            ProGroup.Focus -> {
+                                ControlGrid(FOCUS_CONTROLS, ui, onPick = { picking = it })
+                                ManualFocusPad()
+                            }
+                            ProGroup.Color -> ControlGrid(COLOR_CONTROLS, ui, onPick = { picking = it })
+                            ProGroup.Camera -> {
+                                ControlGrid(CAMERA_CONTROLS, ui, onPick = { picking = it })
+                                CameraUtilityCard(ui = ui)
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                }
+            }
         }
     }
 
-    picking?.let { setting ->
-        PickerDialog(setting, ui, onDismiss = { picking = null })
+    picking?.let { control ->
+        ModalBottomSheet(
+            onDismissRequest = { picking = null },
+            containerColor = StudioSurface,
+            contentColor = StudioText,
+        ) {
+            SettingPickerSheet(
+                control = control,
+                ui = ui,
+                onSelect = { code ->
+                    LiveController.setProp(control.prop, code)
+                    picking = null
+                },
+                onClose = { picking = null },
+            )
+        }
     }
 }
 
 @Composable
-private fun StatusBlock(text: String, busy: Boolean) {
-    Card(Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (busy) CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-            Text(text, style = MaterialTheme.typography.bodyMedium)
+private fun TopHudBar(
+    ui: LiveController.UiState,
+    proMode: Boolean,
+    onTogglePro: (Boolean) -> Unit,
+    onClose: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = StudioText)
+        }
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    ui.model.ifEmpty { "Live View" },
+                    color = StudioText,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                ui.props[Eos.PROP_AE_MODE]?.let { mode ->
+                    Text(
+                        EosValues.aeMode(mode),
+                        color = Color.Black,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(StudioAccent)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            val subParts = buildList {
+                ui.props[Eos.PROP_AVAILABLE_SHOTS]?.takeIf { it > 0 }?.let { add("$it shots left") }
+                if (ui.shots > 0) add("${ui.shots} taken")
+            }
+            if (subParts.isNotEmpty()) {
+                Text(subParts.joinToString(" · "), color = StudioMuted, fontSize = 11.sp, maxLines = 1)
+            }
+        }
+
+        // Sleek Simple / Pro pill toggle
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(StudioSurface)
+                .border(1.dp, StudioBorder, RoundedCornerShape(20.dp))
+                .padding(3.dp),
+        ) {
+            ModePill("Simple", !proMode) { onTogglePro(false) }
+            ModePill("Pro", proMode) { onTogglePro(true) }
         }
     }
 }
 
 @Composable
-private fun Connected(ui: LiveController.UiState, advanced: Boolean, onAdvanced: (Boolean) -> Unit, onPick: (Setting) -> Unit) {
-    // the picture
+private fun ModePill(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = if (selected) Color.Black else StudioMuted,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) StudioAccent else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+    )
+}
+
+@Composable
+private fun ViewfinderCanvas(
+    ui: LiveController.UiState,
+    showGrid: Boolean,
+    showHistogram: Boolean,
+) {
+    val haptics = LocalHapticFeedback.current
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    var tapNorm by remember { mutableStateOf<Offset?>(null) }
+    var focusPulseId by remember { mutableStateOf(0) }
+    var focusConfirmed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(focusPulseId) {
+        if (focusPulseId == 0) return@LaunchedEffect
+        focusConfirmed = false
+        delay(380)
+        focusConfirmed = true
+        delay(1_800)
+        tapNorm = null
+    }
+
+    val reticleAlpha by animateFloatAsState(if (tapNorm != null) 1f else 0f, label = "reticle")
+
     Box(
         Modifier
             .fillMaxWidth()
             .aspectRatio(3f / 2f)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.Black),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black)
+            .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+            .onSizeChanged { boxSize = it }
+            .pointerInput(ui.liveView) {
+                detectTapGestures { offset ->
+                    if (!ui.liveView || boxSize.width <= 0 || boxSize.height <= 0) return@detectTapGestures
+                    val nx = (offset.x / boxSize.width).coerceIn(0.02f, 0.98f)
+                    val ny = (offset.y / boxSize.height).coerceIn(0.02f, 0.98f)
+                    tapNorm = Offset(nx, ny)
+                    focusPulseId++
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    LiveController.touchFocus(nx, ny)
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         val frame = ui.frame
-        if (frame != null) {
-            Image(bitmap = frame, contentDescription = "Live view", modifier = Modifier.fillMaxWidth(), contentScale = ContentScale.Fit)
+        if (frame != null && ui.liveView) {
+            Image(
+                bitmap = frame,
+                contentDescription = "Camera live view",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
         } else {
-            Text(if (ui.liveView) "Waiting for the camera…" else "Live view is off", color = Color.White.copy(alpha = 0.7f))
-        }
-        Row(
-            Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            listOf(Eos.PROP_TV, Eos.PROP_AV, Eos.PROP_ISO, Eos.PROP_EXP_COMP).forEach { prop ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    ui.props[prop]?.let { EosValues.label(prop, it) } ?: "—",
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleSmall,
+                    if (ui.liveView) "Waiting for live preview…" else "Live view paused",
+                    color = StudioMuted,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (!ui.liveView) {
+                    TextButton(onClick = { LiveController.setLiveView(true) }) {
+                        Text("Resume preview", color = StudioAccent)
+                    }
+                }
+            }
+        }
+
+        // Rule-of-thirds grid overlay
+        if (showGrid && ui.liveView) {
+            Canvas(Modifier.fillMaxSize()) {
+                val stroke = Color.White.copy(alpha = 0.22f)
+                val w = size.width
+                val h = size.height
+                drawLine(stroke, Offset(w / 3f, 0f), Offset(w / 3f, h), strokeWidth = 1f)
+                drawLine(stroke, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), strokeWidth = 1f)
+                drawLine(stroke, Offset(0f, h / 3f), Offset(w, h / 3f), strokeWidth = 1f)
+                drawLine(stroke, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), strokeWidth = 1f)
+            }
+        }
+
+        // Animated tap-to-focus reticle
+        val target = tapNorm
+        if (target != null && reticleAlpha > 0.01f) {
+            Canvas(Modifier.fillMaxSize()) {
+                val cx = target.x * size.width
+                val cy = target.y * size.height
+                val boxHalf = 28.dp.toPx()
+                val col = (if (focusConfirmed) StudioFocusOk else StudioAccent).copy(alpha = reticleAlpha)
+                val topLeft = Offset(cx - boxHalf, cy - boxHalf)
+                drawRect(
+                    color = col,
+                    topLeft = topLeft,
+                    size = Size(boxHalf * 2f, boxHalf * 2f),
+                    style = Stroke(width = 2.dp.toPx()),
+                )
+                // Center crosshair ticks
+                val tick = 5.dp.toPx()
+                drawLine(col, Offset(cx - tick, cy), Offset(cx + tick, cy), strokeWidth = 1.5.dp.toPx())
+                drawLine(col, Offset(cx, cy - tick), Offset(cx, cy + tick), strokeWidth = 1.5.dp.toPx())
+            }
+        }
+
+        // Live Luma Histogram (top-right translucent overlay)
+        val hist = ui.histogram
+        if (showHistogram && hist != null && ui.liveView) {
+            Canvas(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .size(width = 104.dp, height = 44.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(4.dp),
+            ) {
+                val step = size.width / hist.size.coerceAtLeast(1)
+                val path = Path().apply {
+                    moveTo(0f, size.height)
+                    hist.forEachIndexed { idx, v ->
+                        lineTo(idx * step, size.height * (1f - v))
+                    }
+                    lineTo(size.width, size.height)
+                    close()
+                }
+                drawPath(path, Color.White.copy(alpha = 0.78f))
+            }
+        }
+
+        // Top-left zoom badge when magnified
+        if (ui.zoomLevel > 1) {
+            Text(
+                "${ui.zoomLevel}×",
+                color = Color.Black,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(StudioAccent)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+
+        // Subtle tap-to-focus hint when idle
+        if (ui.liveView && frame != null && tapNorm == null) {
+            Text(
+                "Tap image to focus",
+                color = Color.White.copy(alpha = 0.65f),
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExposureStrip(ui: LiveController.UiState, onPick: (CameraControl) -> Unit) {
+    val items = listOf(
+        CameraControl("Shutter Speed", Eos.PROP_TV, "TV"),
+        CameraControl("Aperture", Eos.PROP_AV, "AV"),
+        CameraControl("ISO", Eos.PROP_ISO, "ISO"),
+        CameraControl("Exposure Comp", Eos.PROP_EXP_COMP, "EV"),
+    )
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurface)
+            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        items.forEach { ctrl ->
+            val value = ui.props[ctrl.prop]?.let { EosValues.label(ctrl.prop, it) } ?: "—"
+            val editable = ui.available[ctrl.prop].orEmpty().size > 1
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (editable) StudioTile else Color.Transparent)
+                    .clickable(enabled = editable) { onPick(ctrl) }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(ctrl.shortTitle, color = StudioMuted, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                Text(
+                    value,
+                    color = if (editable) StudioText else StudioMuted,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
     }
-
-    // live view and zoom
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        if (ui.liveView) {
-            OutlinedButton(onClick = { LiveController.setLiveView(false) }) { Text("Stop live view") }
-            listOf(1, 5, 10).forEach { level -> FilledTonalButton(onClick = { LiveController.zoom(level) }) { Text("${level}x") } }
-        } else {
-            Button(onClick = { LiveController.setLiveView(true) }) { Text("Start live view") }
-        }
-    }
-
-    // the shutter
-    Button(onClick = { LiveController.shoot() }, modifier = Modifier.fillMaxWidth().height(64.dp)) {
-        Icon(Icons.Filled.PhotoCamera, contentDescription = null)
-        Text("  Take photo", style = MaterialTheme.typography.titleMedium)
-    }
-    if (ui.shots > 0) Text("${ui.shots} taken this session. They are on the camera's card.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    if (ui.message.isNotEmpty()) Text(ui.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-
-    // the settings
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilterChip(selected = !advanced, onClick = { onAdvanced(false) }, label = { Text("Simple") })
-        FilterChip(selected = advanced, onClick = { onAdvanced(true) }, label = { Text("Advanced") })
-    }
-    Card(Modifier.fillMaxWidth()) {
-        Column {
-            SIMPLE.forEach { setting ->
-                val value = ui.props[setting.prop]
-                SettingRow(setting.title, value?.let { EosValues.label(setting.prop, it) } ?: "—", enabled = ui.available[setting.prop].orEmpty().size > 1) { onPick(setting) }
-            }
-        }
-    }
-
-    if (advanced) {
-        Card(Modifier.fillMaxWidth()) {
-            Column {
-                ADVANCED_SETTINGS.forEach { setting ->
-                    val value = ui.props[setting.prop]
-                    SettingRow(setting.title, value?.let { EosValues.label(setting.prop, it) } ?: "—", enabled = ui.available[setting.prop].orEmpty().size > 1) { onPick(setting) }
-                }
-            }
-        }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Electronic level", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                    Switch(checked = ui.props[Eos.PROP_LEVEL] == 1, onCheckedChange = { LiveController.setProp(Eos.PROP_LEVEL, if (it) 1 else 0) })
-                }
-                OutlinedButton(onClick = { LiveController.syncClock() }) { Text("Set the camera's clock from this phone") }
-                Text("Every value the camera reports (raw, for the curious):", style = MaterialTheme.typography.labelMedium)
-                ui.props.entries.sortedBy { it.key }.forEach { (prop, value) ->
-                    Text("0x%04X = 0x%X".format(prop, value), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                }
-            }
-        }
-    }
 }
 
 @Composable
-private fun SettingRow(title: String, value: String, enabled: Boolean, onClick: () -> Unit) {
+private fun ActionDock(
+    ui: LiveController.UiState,
+    showGrid: Boolean,
+    showHistogram: Boolean,
+    onToggleGrid: () -> Unit,
+    onToggleHist: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-        Text(
-            value,
-            style = MaterialTheme.typography.titleMedium,
-            color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        // AF trigger button
+        DockButton(
+            label = "AF",
+            active = false,
+            onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                LiveController.doAf()
+            },
+        ) {
+            Icon(Icons.Filled.CenterFocusStrong, contentDescription = "Autofocus", tint = StudioText, modifier = Modifier.size(20.dp))
+        }
+
+        // Grid toggle
+        DockButton(label = "Grid", active = showGrid, onClick = onToggleGrid) {
+            Icon(Icons.Filled.GridOn, contentDescription = "Grid", tint = if (showGrid) StudioAccent else StudioMuted, modifier = Modifier.size(20.dp))
+        }
+
+        // Classic double-ring circular camera shutter button
+        Box(
+            Modifier
+                .size(68.dp)
+                .clip(CircleShape)
+                .border(3.dp, StudioText, CircleShape)
+                .padding(5.dp)
+                .clip(CircleShape)
+                .background(StudioText)
+                .clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    LiveController.shoot()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(Modifier.size(16.dp).clip(CircleShape).background(StudioAccent.copy(alpha = 0.25f)))
+        }
+
+        // Histogram toggle
+        DockButton(label = "Hist", active = showHistogram, onClick = onToggleHist) {
+            Icon(Icons.Filled.BarChart, contentDescription = "Histogram", tint = if (showHistogram) StudioAccent else StudioMuted, modifier = Modifier.size(20.dp))
+        }
+
+        // Zoom cycle (1× -> 5× -> 10× -> 1×)
+        val nextZoom = when (ui.zoomLevel) {
+            1 -> 5
+            5 -> 10
+            else -> 1
+        }
+        DockButton(label = "${ui.zoomLevel}×", active = ui.zoomLevel > 1, onClick = { LiveController.zoom(nextZoom) }) {
+            Text(
+                "${ui.zoomLevel}×",
+                color = if (ui.zoomLevel > 1) StudioAccent else StudioText,
+                fontWeight = FontWeight.Bold,
+                fontSize = 13.sp,
+            )
+        }
     }
 }
 
 @Composable
-private fun PickerDialog(setting: Setting, ui: LiveController.UiState, onDismiss: () -> Unit) {
-    val options = ui.available[setting.prop].orEmpty()
-    val current = ui.props[setting.prop]
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(setting.title) },
-        text = {
-            if (options.isEmpty()) {
-                Text("The camera does not allow changing this right now (check the mode dial).")
-            } else {
-                LazyColumn {
-                    items(options) { code ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    LiveController.setProp(setting.prop, code)
-                                    onDismiss()
-                                }
-                                .padding(vertical = 12.dp),
-                        ) {
-                            Text(
-                                EosValues.label(setting.prop, code),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (code == current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                fontWeight = if (code == current) FontWeight.Bold else FontWeight.Normal,
-                            )
+private fun DockButton(label: String, active: Boolean, onClick: () -> Unit, icon: @Composable () -> Unit) {
+    Column(
+        Modifier
+            .width(52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) StudioTile else StudioSurface)
+            .border(1.dp, if (active) StudioAccent.copy(alpha = 0.6f) else StudioBorder, RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        icon()
+        Text(label, color = if (active) StudioAccent else StudioMuted, fontSize = 10.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun ProCategoryBar(selected: ProGroup, onSelect: (ProGroup) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurface)
+            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        ProGroup.entries.forEach { group ->
+            val active = group == selected
+            Box(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (active) StudioAccent else Color.Transparent)
+                    .clickable { onSelect(group) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    group.label,
+                    color = if (active) Color.Black else StudioMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlGrid(controls: List<CameraControl>, ui: LiveController.UiState, onPick: (CameraControl) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        controls.chunked(2).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { ctrl ->
+                    val rawVal = ui.props[ctrl.prop]
+                    val valueText = rawVal?.let { EosValues.label(ctrl.prop, it) } ?: "—"
+                    val editable = ui.available[ctrl.prop].orEmpty().size > 1
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (editable) StudioSurface else StudioSurface.copy(alpha = 0.55f))
+                            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+                            .clickable(enabled = editable) { onPick(ctrl) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            ctrl.title,
+                            color = StudioMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            valueText,
+                            color = if (editable) StudioText else StudioMuted,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ManualFocusPad() {
+    val haptics = LocalHapticFeedback.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurface)
+            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Manual Focus Drive (Near ↔ Far)", color = StudioMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+            Text(
+                "Cancel AF",
+                color = StudioAccent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { LiveController.cancelAf() }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val steps = listOf(
+                "<<<" to Eos.LENS_NEAR_3,
+                "<<" to Eos.LENS_NEAR_2,
+                "<" to Eos.LENS_NEAR_1,
+                ">" to Eos.LENS_FAR_1,
+                ">>" to Eos.LENS_FAR_2,
+                ">>>" to Eos.LENS_FAR_3,
+            )
+            steps.forEach { (lbl, step) ->
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(StudioTile)
+                        .border(1.dp, StudioBorder, RoundedCornerShape(8.dp))
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            LiveController.driveLens(step)
                         }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(lbl, color = StudioText, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraUtilityCard(ui: LiveController.UiState) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(StudioSurface)
+            .border(1.dp, StudioBorder, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Electronic level", color = StudioText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                Text("Camera viewfinder level indicator", color = StudioMuted, fontSize = 11.sp)
+            }
+            Switch(
+                checked = ui.props[Eos.PROP_LEVEL] == 1,
+                onCheckedChange = { LiveController.setProp(Eos.PROP_LEVEL, if (it) 1 else 0) },
+                colors = SwitchDefaults.colors(checkedTrackColor = StudioAccent, checkedThumbColor = Color.Black),
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { LiveController.setLiveView(!ui.liveView) },
+                modifier = Modifier.weight(1f).height(42.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+                Icon(
+                    if (ui.liveView) Icons.Filled.VideocamOff else Icons.Filled.Videocam,
+                    contentDescription = null,
+                    tint = StudioText,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(if (ui.liveView) "Pause LV" else "Start LV", color = StudioText, fontSize = 12.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { LiveController.syncClock() },
+                modifier = Modifier.weight(1f).height(42.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+                Icon(Icons.Filled.Schedule, contentDescription = null, tint = StudioText, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Sync clock", color = StudioText, fontSize = 12.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingPickerSheet(
+    control: CameraControl,
+    ui: LiveController.UiState,
+    onSelect: (Int) -> Unit,
+    onClose: () -> Unit,
+) {
+    val options = ui.available[control.prop].orEmpty()
+    val current = ui.props[control.prop]
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(control.title, color = StudioText, style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            TextButton(onClick = onClose) { Text("Close", color = StudioMuted) }
+        }
+        if (options.isEmpty()) {
+            Text("Locked by the camera's current mode dial.", color = StudioMuted, style = MaterialTheme.typography.bodyMedium)
+        } else {
+            val cols = if (options.all { EosValues.label(control.prop, it).length <= 8 }) 3 else 2
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(cols),
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+            ) {
+                items(options) { code ->
+                    val active = code == current
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) StudioAccent else StudioTile)
+                            .border(1.dp, if (active) StudioAccent else StudioBorder, RoundedCornerShape(10.dp))
+                            .clickable { onSelect(code) }
+                            .padding(horizontal = 10.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            EosValues.label(control.prop, code),
+                            color = if (active) Color.Black else StudioText,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+        }
+    }
 }

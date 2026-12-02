@@ -121,8 +121,43 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         return if (reply.ok) LiveView.jpegOf(reply.data) else null
     }
 
+    /** One parsed Live View frame with JPEG, coordinate grid (e.g. 6000x4000), and luma histogram. */
+    fun liveViewFrameData(): LiveViewFrame? {
+        val reply = client.operation(Eos.OP_GET_VIEWFINDER, 0x200000, 0, 0)
+        return if (reply.ok && reply.data.isNotEmpty()) LiveView.parseFrame(reply.data) else null
+    }
+
+    /** Raw 0x9153 viewfinder reply bytes (includes TLV metadata + JPEG). */
+    fun liveViewRaw(): ByteArray? {
+        val reply = client.operation(Eos.OP_GET_VIEWFINDER, 0x200000, 0, 0)
+        return if (reply.ok && reply.data.isNotEmpty()) reply.data else null
+    }
+
+    /** Executes an arbitrary read-only/AF PTP operation and returns its response code (for probing). */
+    fun rawOp(code: Int, vararg params: Int): Int = client.operation(code, *params).code
+
     /** 1, 5 or 10 (times magnification). */
     fun zoom(level: Int): Boolean = client.operation(Eos.OP_ZOOM, level).ok
+
+    /** Pans the magnified Live View box to ([x], [y]) in the camera's coordinate space. */
+    fun setZoomPosition(x: Int, y: Int): Boolean = client.operation(Eos.OP_ZOOM_POSITION, x, y).ok
+
+    /** Sets Touch AF position to ([x], [y]) in the camera's Live View coordinate space and triggers AF. */
+    fun touchAf(x: Int, y: Int): Boolean {
+        val posOk = client.operation(Eos.OP_TOUCH_AF_POSITION, 3, x, y).ok
+        val afOk = client.operation(Eos.OP_DO_AF).ok
+        log("touchAf($x,$y) pos=$posOk doAf=$afOk")
+        return posOk || afOk
+    }
+
+    /** Triggers autofocus (equivalent to AF-ON / half-press). */
+    fun doAf(): Boolean = client.operation(Eos.OP_DO_AF).ok
+
+    /** Cancels an active autofocus operation. */
+    fun cancelAf(): Boolean = client.operation(Eos.OP_AF_CANCEL).ok
+
+    /** Manually drives lens focus near/far (see [Eos.LENS_NEAR_1]..[Eos.LENS_FAR_3]). */
+    fun driveLens(step: Int): Boolean = client.operation(Eos.OP_DRIVE_LENS, step).ok
 
     /** Lists the memory cards currently inserted in the camera (for example SD1 and SD2). */
     fun listStorages(): List<CameraStorage> {

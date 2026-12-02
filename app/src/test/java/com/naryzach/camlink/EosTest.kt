@@ -106,6 +106,39 @@ class EosTest {
     }
 
     @Test
+    fun `parses Live View TLV coordinate grid and histogram`() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 0xFF.toByte(), 0xD9.toByte())
+        val tlvJpeg = le(8 + jpeg.size).putInt(8 + jpeg.size).putInt(0x01).put(jpeg).array()
+        val tlvCoord = le(16).putInt(16).putInt(0x0E).putInt(6000).putInt(4000).array()
+        val tlvHist = le(8 + 256 * 4).apply {
+            putInt(8 + 256 * 4).putInt(0x11)
+            for (i in 0 until 256) putInt(i * 10)
+        }.array()
+        val frame = LiveView.parseFrame(tlvJpeg + tlvCoord + tlvHist)!!
+        assertArrayEquals(jpeg, frame.jpeg)
+        assertEquals(6000, frame.coordWidth)
+        assertEquals(4000, frame.coordHeight)
+        assertEquals(64, frame.histogram?.size)
+        assertEquals(1f, frame.histogram!!.last(), 0.001f)
+    }
+
+    @Test
+    fun `formats expanded R6 Mark II advanced shooting properties`() {
+        assertEquals("5000K", EosValues.label(Eos.PROP_COLOR_TEMP, 5000))
+        assertEquals("A3", EosValues.label(Eos.PROP_WB_SHIFT_BA, 3))
+        assertEquals("B4", EosValues.label(Eos.PROP_WB_SHIFT_BA, -4))
+        assertEquals("M2", EosValues.label(Eos.PROP_WB_SHIFT_MG, -2))
+        assertEquals("G5", EosValues.label(Eos.PROP_WB_SHIFT_MG, 5))
+        assertEquals("Fine Detail", EosValues.label(Eos.PROP_PICTURE_STYLE, 0x88))
+        assertEquals("High-speed+", EosValues.label(Eos.PROP_DRIVE_MODE, 0x12))
+        assertEquals("Servo AF", EosValues.label(Eos.PROP_FOCUS_MODE, 2))
+        assertEquals("Whole Area AF", EosValues.label(Eos.PROP_AF_METHOD, 0x0E))
+        assertEquals("1.6× Crop", EosValues.label(Eos.PROP_ASPECT_RATIO, 1))
+        assertEquals("±1", EosValues.label(Eos.PROP_AEB, 0x08))
+        assertEquals("Adobe RGB", EosValues.label(Eos.PROP_COLOR_SPACE, 2))
+    }
+
+    @Test
     fun `property payload layout`() {
         assertEquals("0c0000001cd1000004000000", Hex.encode(Eos.setPropPayload(Eos.PROP_CAPTURE_DEST, Eos.DEST_PC)))
     }

@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-/** Live view & remote shooting controls, backed by the shared [CameraWifiHub] session. */
+/** Live view, touch-to-focus, manual focus drive, and full shooting controls over [CameraWifiHub]. */
 object LiveController {
     enum class Phase { Idle, Connecting, Connected, Failed }
 
@@ -20,6 +20,10 @@ object LiveController {
         val model: String = "",
         val liveView: Boolean = false,
         val frame: ImageBitmap? = null,
+        val coordWidth: Int = 6000,
+        val coordHeight: Int = 4000,
+        val histogram: FloatArray? = null,
+        val zoomLevel: Int = 1,
         val props: Map<Int, Int> = emptyMap(),
         val available: Map<Int, List<Int>> = emptyMap(),
         val shots: Int = 0,
@@ -40,6 +44,10 @@ object LiveController {
                 model = s.model,
                 liveView = s.liveViewOn,
                 frame = s.frame,
+                coordWidth = s.coordWidth,
+                coordHeight = s.coordHeight,
+                histogram = s.histogram,
+                zoomLevel = s.zoomLevel,
                 props = s.props,
                 available = s.available,
                 shots = s.shots,
@@ -75,10 +83,33 @@ object LiveController {
 
     fun setLiveView(on: Boolean) = CameraWifiHub.setLiveView(on)
 
-    fun zoom(level: Int) = CameraWifiHub.enqueue { it.zoom(level) }
+    fun zoom(level: Int) = CameraWifiHub.enqueue { camera ->
+        if (camera.zoom(level)) CameraWifiHub.setZoomLevel(level)
+    }
+
+    /**
+     * Taps to focus at normalized image coordinates ([normX], [normY]) in `0f..1f`.
+     * Scales to the camera's Live View coordinate space (e.g. 6000×4000), moves the AF point
+     * (and zoom window if magnified), and triggers autofocus.
+     */
+    fun touchFocus(normX: Float, normY: Float) = CameraWifiHub.enqueue { camera ->
+        val s = CameraWifiHub.state.value
+        val x = (normX.coerceIn(0.02f, 0.98f) * s.coordWidth).toInt()
+        val y = (normY.coerceIn(0.02f, 0.98f) * s.coordHeight).toInt()
+        if (s.zoomLevel > 1) {
+            camera.setZoomPosition(x, y)
+        }
+        camera.touchAf(x, y)
+    }
+
+    fun doAf() = CameraWifiHub.enqueue { camera -> camera.doAf() }
+
+    fun cancelAf() = CameraWifiHub.enqueue { camera -> camera.cancelAf() }
+
+    fun driveLens(step: Int) = CameraWifiHub.enqueue { camera -> camera.driveLens(step) }
 
     fun syncClock() = CameraWifiHub.enqueue { camera ->
         val ok = camera.setClock(System.currentTimeMillis() / 1000)
-        CameraWifiHub.setNotice(if (ok) "Camera clock set from the phone" else "The camera refused the clock")
+        CameraWifiHub.setNotice(if (ok) "Camera clock synced from phone" else "Camera refused clock update")
     }
 }

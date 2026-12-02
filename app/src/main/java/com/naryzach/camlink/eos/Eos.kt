@@ -8,8 +8,7 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Canon's EOS extension of PTP, as seen in the capture of EOS Utility talking to an EOS R6 Mark II (and documented, for older bodies, by libgphoto2).
- * Operation and property codes below were each seen on the wire unless marked "from libgphoto2".
+ * Canon's EOS extension of PTP, verified against a Canon EOS R6 Mark II (firmware 1.7.0).
  */
 object Eos {
     const val OP_SET_PROP = 0x9110
@@ -21,28 +20,57 @@ object Eos {
     const val OP_REMOTE_RELEASE_ON = 0x9128
     const val OP_REMOTE_RELEASE_OFF = 0x9129
     const val OP_GET_VIEWFINDER = 0x9153
+    const val OP_DO_AF = 0x9154
+    const val OP_DRIVE_LENS = 0x9155
     const val OP_ZOOM = 0x9158
+    const val OP_ZOOM_POSITION = 0x9159
+    const val OP_SET_LIVE_AF_FRAME = 0x915A
+    const val OP_TOUCH_AF_POSITION = 0x915B
+    const val OP_AF_CANCEL = 0x9160
 
+    // Verified R6 Mark II property codes (from live props_probe)
     const val PROP_AV = 0xD101
     const val PROP_TV = 0xD102
     const val PROP_ISO = 0xD103
     const val PROP_EXP_COMP = 0xD104
-    const val PROP_AE_MODE = 0xD105 // from libgphoto2
-    const val PROP_DRIVE_MODE = 0xD106 // from libgphoto2
-    const val PROP_METERING = 0xD107 // from libgphoto2
-    const val PROP_FOCUS_MODE = 0xD108 // from libgphoto2
+    const val PROP_AE_MODE = 0xD105
+    const val PROP_DRIVE_MODE = 0xD106
+    const val PROP_METERING = 0xD107
+    const val PROP_FOCUS_MODE = 0xD108
     const val PROP_WB = 0xD109
+    const val PROP_COLOR_TEMP = 0xD10A
+    const val PROP_WB_SHIFT_BA = 0xD10B
+    const val PROP_WB_SHIFT_MG = 0xD10C
+    const val PROP_WB_BRACKET_BA = 0xD10D
+    const val PROP_WB_BRACKET_MG = 0xD10E
+    const val PROP_COLOR_SPACE = 0xD10F
     const val PROP_PICTURE_STYLE = 0xD110
+    const val PROP_BATTERY_LEVEL = 0xD111
+    const val PROP_AUTO_POWER_OFF = 0xD114
+    const val PROP_AVAILABLE_SHOTS = 0xD11B
     const val PROP_CAPTURE_DEST = 0xD11C
+    const val PROP_FLASH_EXP_COMP = 0xD126
+    const val PROP_HIGH_ISO_NR = 0xD178
     const val PROP_CLOCK = 0xD17C
+    const val PROP_ASPECT_RATIO = 0xD194
     const val PROP_EVF_OUTPUT = 0xD1B0
     const val PROP_AF_METHOD = 0xD1BA
+    const val PROP_ALO_MODE = 0xD1C1
     const val PROP_LEVEL = 0xD1C9
+    const val PROP_AEB = 0xD1D9
 
     const val EVF_OFF = 0
     const val EVF_PC_AND_CAMERA = 3
     const val DEST_CARD = 1
     const val DEST_PC = 4
+
+    // Manual focus lens drive steps (0x9155)
+    const val LENS_NEAR_1 = 0x0001
+    const val LENS_NEAR_2 = 0x0002
+    const val LENS_NEAR_3 = 0x0003
+    const val LENS_FAR_1 = 0x8001
+    const val LENS_FAR_2 = 0x8002
+    const val LENS_FAR_3 = 0x8003
 
     const val EVENT_OBJECT_ADDED_EX = 0xC181
     const val EVENT_PROP_CHANGED = 0xC189
@@ -92,7 +120,6 @@ object EosEvents {
                     events += EosEvent.AvailList(prop, values)
                 }
                 Eos.EVENT_OBJECT_ADDED_NEW -> if (size >= 28) {
-                    // Verified in R6 II capture: +8 handle(u32), +12 format(u16/u32), +20 size(u64)
                     val handle = b.getInt(offset + 8)
                     val format = b.getShort(offset + 12).toInt() and 0xFFFF
                     val sizeBytes = b.getLong(offset + 20)
@@ -120,7 +147,7 @@ object EosEvents {
     }
 }
 
-/** Turns the camera's setting codes into what a photographer reads (and back). The camera only ever offers codes, so there is no reverse table. */
+/** Turns the camera's setting codes into clean photographer-friendly labels. */
 object EosValues {
     private val ISO_STEPS = doubleArrayOf(
         100.0, 125.0, 160.0, 200.0, 250.0, 320.0, 400.0, 500.0, 640.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3200.0, 4000.0, 5000.0,
@@ -130,7 +157,7 @@ object EosValues {
         1.0, 1.1, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 2.8, 3.2, 3.5, 4.0, 4.5, 5.0, 5.6, 6.3, 7.1, 8.0, 9.0, 10.0, 11.0, 13.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0,
         29.0, 32.0, 36.0, 40.0, 45.0, 51.0, 57.0, 64.0,
     )
-    private val SHUTTER_STEPS = doubleArrayOf( // seconds, longest first
+    private val SHUTTER_STEPS = doubleArrayOf(
         30.0, 25.0, 20.0, 15.0, 13.0, 10.0, 8.0, 6.0, 5.0, 4.0, 3.2, 2.5, 2.0, 1.6, 1.3, 1.0, 0.8, 0.6, 0.5, 0.4, 0.3, 1 / 4.0, 1 / 5.0, 1 / 6.0, 1 / 8.0,
         1 / 10.0, 1 / 13.0, 1 / 15.0, 1 / 20.0, 1 / 25.0, 1 / 30.0, 1 / 40.0, 1 / 50.0, 1 / 60.0, 1 / 80.0, 1 / 100.0, 1 / 125.0, 1 / 160.0, 1 / 200.0,
         1 / 250.0, 1 / 320.0, 1 / 400.0, 1 / 500.0, 1 / 640.0, 1 / 800.0, 1 / 1000.0, 1 / 1250.0, 1 / 1600.0, 1 / 2000.0, 1 / 2500.0, 1 / 3200.0,
@@ -139,16 +166,13 @@ object EosValues {
 
     private fun nearest(steps: DoubleArray, x: Double): Double = steps.minBy { abs(ln(it) - ln(x)) }
 
-    /** 0 is Auto; otherwise 100 x 2^((code - 0x48) / 8), a code step of 8 being one stop. */
     fun iso(code: Int): String = if (code == 0) "Auto" else nearest(ISO_STEPS, 100.0 * 2.0.pow((code - 0x48) / 8.0)).roundToInt().toString()
 
-    /** f-number = 2^((code - 8) / 16): 0x08 is f/1.0, 0x18 f/2, 0x28 f/4, 0x38 f/8. */
     fun aperture(code: Int): String {
         val f = nearest(F_STOPS, 2.0.pow((code - 8) / 16.0))
         return "f/" + if (f == f.roundToInt().toDouble()) f.roundToInt().toString() else "%.1f".format(java.util.Locale.US, f)
     }
 
-    /** Seconds = 2^(-(code - 0x38) / 8): 0x38 is 1 s, 0x70 about 1/125 s, 0x10 about 30 s. 0x0C is Bulb. */
     fun shutter(code: Int): String {
         if (code == 0x0C) return "Bulb"
         val s = nearest(SHUTTER_STEPS, 2.0.pow(-(code - 0x38) / 8.0))
@@ -159,7 +183,6 @@ object EosValues {
         }
     }
 
-    /** A signed byte in eighths of a stop. */
     fun exposureComp(code: Int): String {
         val eighths = code.toByte().toInt()
         if (eighths == 0) return "0"
@@ -175,28 +198,81 @@ object EosValues {
         return (if (third < 0) "−" else "+") + text
     }
 
+    fun aeMode(code: Int): String = when (code) {
+        0 -> "P"
+        1 -> "Tv"
+        2 -> "Av"
+        3 -> "M"
+        4 -> "Bulb"
+        7 -> "C1"
+        0x10 -> "C2"
+        0x11 -> "C3"
+        0x26 -> "Fv"
+        9 -> "Auto+"
+        else -> "Mode %02x".format(code)
+    }
+
     fun whiteBalance(code: Int): String = when (code) {
-        0 -> "Auto"
+        0 -> "Auto (Ambience)"
+        0x17 -> "Auto (White)"
         1 -> "Daylight"
+        8 -> "Shade"
         2 -> "Cloudy"
         3 -> "Tungsten"
         4 -> "Fluorescent"
         5 -> "Flash"
         6 -> "Custom"
-        8 -> "Shade"
-        9 -> "Color temp"
-        0x17 -> "Auto (white)"
+        9 -> "Color Temp (K)"
         else -> "WB %02x".format(code)
     }
 
+    fun colorTemp(code: Int): String = "${code}K"
+
+    fun wbShiftBA(code: Int): String = when {
+        code == 0 -> "0"
+        code > 0 -> "A$code"
+        else -> "B${abs(code)}"
+    }
+
+    fun wbShiftMG(code: Int): String = when {
+        code == 0 -> "0"
+        code > 0 -> "G$code"
+        else -> "M${abs(code)}"
+    }
+
+    fun wbBracket(code: Int): String = if (code == 0) "Off" else "±$code"
+
+    fun colorSpace(code: Int): String = when (code) {
+        1 -> "sRGB"
+        2 -> "Adobe RGB"
+        else -> "CS $code"
+    }
+
+    fun pictureStyle(code: Int): String = when (code) {
+        0x87 -> "Auto"
+        0x81 -> "Standard"
+        0x82 -> "Portrait"
+        0x83 -> "Landscape"
+        0x88 -> "Fine Detail"
+        0x84 -> "Neutral"
+        0x85 -> "Faithful"
+        0x86 -> "Monochrome"
+        0x21 -> "User Def. 1"
+        0x22 -> "User Def. 2"
+        0x23 -> "User Def. 3"
+        else -> "Style %02x".format(code)
+    }
+
     fun driveMode(code: Int): String = when (code) {
-        0 -> "Single"
-        1 -> "Continuous"
-        4 -> "Continuous H+"
-        5 -> "Continuous L"
-        6 -> "Continuous H"
+        0x00 -> "Single"
+        0x12 -> "High-speed+"
+        0x04 -> "High-speed"
+        0x05 -> "Low-speed"
+        0x01 -> "Continuous"
+        0x06 -> "Continuous H"
         0x10 -> "Timer 10s"
         0x11 -> "Timer 2s"
+        0x07 -> "Timer Continuous"
         else -> "Drive %02x".format(code)
     }
 
@@ -208,34 +284,105 @@ object EosValues {
         else -> "Meter %02x".format(code)
     }
 
+    fun focusMode(code: Int): String = when (code) {
+        0 -> "One-Shot AF"
+        1 -> "AI Focus AF"
+        2 -> "Servo AF"
+        3 -> "Manual Focus"
+        else -> "AF Op %02x".format(code)
+    }
+
     fun afMethod(code: Int): String = when (code) {
         0x00 -> "1-point AF"
-        0x01 -> "Expand AF"
-        0x02 -> "Expand AF around"
-        0x04 -> "Flexible Zone 1"
-        0x05 -> "Flexible Zone 2"
-        0x06 -> "Flexible Zone 3"
-        0x08 -> "Whole area AF"
+        0x01 -> "1-point AF"
+        0x02 -> "Expand AF"
+        0x05 -> "Expand AF"
+        0x06 -> "Expand AF Around"
         0x0A -> "Spot AF"
-        0x0E -> "Tracking"
+        0x0B -> "Flexible Zone 1"
+        0x0C -> "Flexible Zone 2"
+        0x0D -> "Flexible Zone 3"
+        0x0E -> "Whole Area AF"
         else -> "AF %02x".format(code)
+    }
+
+    fun aloOrNr(code: Int): String = when (code) {
+        0 -> "Standard"
+        1 -> "Low"
+        2 -> "Strong"
+        3 -> "Off"
+        else -> "Level $code"
+    }
+
+    fun aeb(code: Int): String = if (code == 0) "Off" else "±" + exposureComp(code).removePrefix("+")
+
+    fun aspectRatio(code: Int): String = when (code) {
+        0 -> "3:2 (Full)"
+        1 -> "1.6× Crop"
+        2 -> "1:1"
+        7 -> "4:3"
+        13 -> "16:9"
+        else -> "Aspect $code"
+    }
+
+    fun captureDest(code: Int): String = when (code) {
+        1 -> "Card only"
+        2 -> "Camera + Card"
+        4 -> "Remote host"
+        5 -> "Card + Host"
+        6 -> "Card + Host (2)"
+        else -> "Dest $code"
+    }
+
+    fun autoPowerOff(code: Int): String = when (code) {
+        0, -1 -> "Off"
+        15 -> "15 s"
+        30 -> "30 s"
+        60 -> "1 min"
+        180 -> "3 min"
+        300 -> "5 min"
+        600 -> "10 min"
+        1800 -> "30 min"
+        else -> if (code >= 60) "${code / 60} min" else "${code} s"
     }
 
     fun label(prop: Int, code: Int): String = when (prop) {
         Eos.PROP_ISO -> iso(code)
         Eos.PROP_AV -> aperture(code)
         Eos.PROP_TV -> shutter(code)
-        Eos.PROP_EXP_COMP -> exposureComp(code)
+        Eos.PROP_EXP_COMP, Eos.PROP_FLASH_EXP_COMP -> exposureComp(code)
+        Eos.PROP_AE_MODE -> aeMode(code)
         Eos.PROP_WB -> whiteBalance(code)
+        Eos.PROP_COLOR_TEMP -> colorTemp(code)
+        Eos.PROP_WB_SHIFT_BA -> wbShiftBA(code)
+        Eos.PROP_WB_SHIFT_MG -> wbShiftMG(code)
+        Eos.PROP_WB_BRACKET_BA, Eos.PROP_WB_BRACKET_MG -> wbBracket(code)
+        Eos.PROP_COLOR_SPACE -> colorSpace(code)
+        Eos.PROP_PICTURE_STYLE -> pictureStyle(code)
         Eos.PROP_DRIVE_MODE -> driveMode(code)
         Eos.PROP_METERING -> metering(code)
+        Eos.PROP_FOCUS_MODE -> focusMode(code)
         Eos.PROP_AF_METHOD -> afMethod(code)
+        Eos.PROP_HIGH_ISO_NR, Eos.PROP_ALO_MODE -> aloOrNr(code)
+        Eos.PROP_AEB -> aeb(code)
+        Eos.PROP_ASPECT_RATIO -> aspectRatio(code)
+        Eos.PROP_CAPTURE_DEST -> captureDest(code)
+        Eos.PROP_AUTO_POWER_OFF -> autoPowerOff(code)
+        Eos.PROP_LEVEL -> if (code == 1) "On" else "Off"
         else -> "0x%x".format(code)
     }
 }
 
+/** One parsed Live View frame from 0x9153: JPEG image + touch/zoom coordinate space + optional 64-bin luma histogram. */
+data class LiveViewFrame(
+    val jpeg: ByteArray,
+    val coordWidth: Int = 6000,
+    val coordHeight: Int = 4000,
+    val histogram: FloatArray? = null,
+)
+
 object LiveView {
-    /** The JPEG inside a GetViewFinderData reply: from the first start-of-image to the last end-of-image. Null when the camera sent no frame. */
+    /** The JPEG inside a GetViewFinderData reply: from the first start-of-image to the last end-of-image. Null when no frame. */
     fun jpegOf(reply: ByteArray): ByteArray? {
         var start = -1
         for (i in 0 until reply.size - 2) {
@@ -253,5 +400,53 @@ object LiveView {
             }
         }
         return if (end > start) reply.copyOfRange(start, end) else null
+    }
+
+    /** Parses Canon 0x9153 TLV stream: tag 0x01 = JPEG, tag 0x0E = coordinate size (e.g. 6000x4000), tag 0x11 = histogram. */
+    fun parseFrame(reply: ByteArray): LiveViewFrame? {
+        if (reply.size < 8) return null
+        val b = ByteBuffer.wrap(reply).order(ByteOrder.LITTLE_ENDIAN)
+        var jpeg: ByteArray? = null
+        var coordW = 6000
+        var coordH = 4000
+        var hist: FloatArray? = null
+        var off = 0
+        while (off + 8 <= reply.size) {
+            val sz = b.getInt(off)
+            val tag = b.getInt(off + 4)
+            if (sz < 8 || off + sz > reply.size) break
+            when (tag) {
+                0x01 -> {
+                    val slice = reply.copyOfRange(off + 8, off + sz)
+                    jpeg = jpegOf(slice) ?: slice
+                }
+                0x0E -> if (sz >= 16) {
+                    val w = b.getInt(off + 8)
+                    val h = b.getInt(off + 12)
+                    if (w in 100..20000 && h in 100..20000) {
+                        coordW = w
+                        coordH = h
+                    }
+                }
+                0x11 -> if (sz >= 8 + 256 * 4) {
+                    // First 256 u32 bins are luminance histogram; downsample 4:1 into 64 clean normalized bars
+                    val bins = FloatArray(64)
+                    var maxVal = 1f
+                    for (i in 0 until 64) {
+                        var sum = 0L
+                        for (k in 0 until 4) {
+                            sum += b.getInt(off + 8 + (i * 4 + k) * 4).toLong() and 0xFFFF_FFFFL
+                        }
+                        bins[i] = sum.toFloat()
+                        if (bins[i] > maxVal) maxVal = bins[i]
+                    }
+                    for (i in 0 until 64) bins[i] = (bins[i] / maxVal).coerceIn(0f, 1f)
+                    hist = bins
+                }
+            }
+            off += sz
+        }
+        val finalJpeg = jpeg ?: jpegOf(reply) ?: return null
+        return LiveViewFrame(finalJpeg, coordW, coordH, hist)
     }
 }

@@ -132,8 +132,17 @@ Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will ei
   - `0xD17C` (`PROP_CLOCK`): UTC Unix epoch seconds (`u32`)
   - `0xD1B0` (`PROP_EVF_OUTPUT`): `3` = PC + camera LCD (`EVF_PC_AND_CAMERA`), `0` = off
   - `0xD101` Aperture, `0xD102` Shutter, `0xD103` ISO, `0xD104` EV comp, `0xD106` Drive mode, `0xD107` Metering, `0xD109` White balance, `0xD1BA` AF area, `0xD1C9` Electronic level
-- `0x9153` (`EOS_GetViewFinderData`, params `0x200000, 0, 0`): returns JPEG frame (slice from `FF D8 FF` to last `FF D9`)
+- `0x9153` (`EOS_GetViewFinderData`, params `0x200000, 0, 0`): returns TLV stream containing:
+  - `tag 0x01`: JPEG frame (`FF D8 FF`..`FF D9`)
+  - `tag 0x0E`: Live View coordinate space (`u32 width = 6000`, `u32 height = 4000` on R6 II)
+  - `tag 0x11`: Live luminance/RGB histogram (`256 × u32` bins per channel)
+- `0x9154` (`EOS_DoAf`): triggers autofocus (`0x2001` OK on R6 II)
+- `0x9155` (`EOS_DriveLens`, param `0x0001..0x0003` Near 1–3, `0x8001..0x8003` Far 1–3): manual lens focus stepping (`0x2001` OK on R6 II)
 - `0x9158` (`EOS_Zoom`, `1 | 5 | 10`): Live View magnification
+- `0x9159` (`EOS_ZoomPosition`, `x, y` in `6000×4000`): pans magnified Live View box (`0x2001` OK on R6 II)
+- `0x915B` (`EOS_TouchAfPosition`, `type=3, x, y` in `6000×4000`): moves touch-AF point to tapped location (`0x2001` OK on R6 II); follow with `0x9154` to focus
+- `0x9160` (`EOS_AfCancel`): cancels active autofocus (`0x2001` OK on R6 II)
+- Additional verified R6 II changeable properties: `0xD108` AF Operation (`0`=One-Shot, `1`=AI Focus, `2`=Servo), `0xD10A` Color Temp (`2500K–10000K`), `0xD10B`/`0xD10C` WB Shift B↔A & M↔G (`-9..+9`), `0xD10D`/`0xD10E` WB Bracket, `0xD10F` Color Space (`1`=sRGB, `2`=Adobe RGB), `0xD110` Picture Style (`0x81..0x88`, `0x21..0x23`), `0xD114` Auto Power Off, `0xD11B` Available Shots, `0xD126` Flash Exp Comp, `0xD178` High ISO NR, `0xD194` Aspect Ratio (`0`=3:2, `1`=1.6× Crop, `2`=1:1, `7`=4:3, `13`=16:9), `0xD1C1` Auto Lighting Optimizer, `0xD1D9` AE Bracketing.
 - Remote shutter in Live View: enter remote shooting (`0x9114(1)`, `0x9189(1)`, `0x9189(2)`), then `0x9128(3, 0)` press → hold → `0x9129(3)` release
 
 ### Card Browsing, Thumbnails & Fast Downloads

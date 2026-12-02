@@ -110,14 +110,24 @@ class LinkService : Service() {
             }
             return WifiHandoffResult.Failed(detail)
         }
-        // Android's WifiNetworkSpecifier actively scans until the AP beacon appears, so start scanning early instead of sleeping the full 6 s
-        val preWait = minOf(ap.waitMs.toLong(), 1_200L).coerceAtLeast(300L)
+        // Start scanning slightly early; if Android's first scan finishes before the AP starts beaconing, retry once
+        val preWait = minOf(ap.waitMs.toLong(), 2_200L).coerceAtLeast(1_500L)
         delay(preWait)
         onStatus("Joining ${ap.ssid}…")
-        val joined = CameraWifi.join(
-            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
+        var joinStart = System.currentTimeMillis()
+        var joined = CameraWifi.join(
+            applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
             fallbackToWpa2 = false,
         )
+        if (joined == null && System.currentTimeMillis() - joinStart < 15_000) {
+            LinkBus.log("wifi handoff: AP still booting; retrying join in 2 s")
+            delay(2_000)
+            joinStart = System.currentTimeMillis()
+            joined = CameraWifi.join(
+                applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
+                fallbackToWpa2 = false,
+            )
+        }
         if (joined == null) {
             LinkBus.log("wifi handoff: phone could not join '${ap.ssid}'")
             session.wifi.stop()
@@ -136,7 +146,13 @@ class LinkService : Service() {
         LinkBus.log("wifi handoff: released network, stop=$stopped")
     }
 
-    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false, probeLive: Boolean = false, probePhotos: Boolean = false) {
+    private suspend fun joinCameraNetwork(
+        session: CanonSession,
+        forceWpa2: Boolean = false,
+        probeLive: Boolean = false,
+        probePhotos: Boolean = false,
+        probeProps: Boolean = false,
+    ) {
         val result = acquireCameraWifi(session, forceWpa2 = forceWpa2)
         if (result !is WifiHandoffResult.Joined) {
             LinkBus.log("join: ${(result as WifiHandoffResult.Failed).reason}")
@@ -217,6 +233,66 @@ class LinkService : Service() {
                                 tmpFile.delete()
                             }
                         }
+                    }
+                    if (probeProps) {
+                        val sb = StringBuilder()
+                        sb.appendLine("MODEL=${cam.model}")
+                        cam.startLiveView()
+                        delay(400)
+                        cam.pollEvents()
+                        val rawLv = cam.liveViewRaw()
+                        sb.appendLine("LV_RAW_LEN=${rawLv?.size ?: 0}")
+                        if (rawLv != null && rawLv.size >= 8) {
+                            val b = java.nio.ByteBuffer.wrap(rawLv).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            var off = 0
+                            while (off + 8 <= rawLv.size) {
+                                val sz = b.getInt(off)
+                                val tag = b.getInt(off + 4)
+                                if (sz < 8 || off + sz > rawLv.size) break
+                                if (tag == 1) {
+                                    sb.appendLine("LV_TLV tag=0x01 sz=$sz (JPEG)")
+                                } else {
+                                    val ints = (off + 8 until minOf(off + sz, off + 48) step 4)
+                                        .filter { it + 4 <= off + sz }
+                                        .map { b.getInt(it) }
+                                    sb.appendLine("LV_TLV tag=0x%02x sz=%d ints=%s".format(tag, sz, ints.joinToString(",") { "0x%x".format(it) }))
+                                }
+                                off += sz
+                            }
+                        }
+                        // Dump all available lists & properties
+                        val pMap = cam.props.value
+                        val aMap = cam.available.value
+                        sb.appendLine("PROPS_COUNT=${pMap.size} AVAIL_COUNT=${aMap.size}")
+                        for (k in (pMap.keys + aMap.keys).sorted()) {
+                            val v = pMap[k]
+                            val av = aMap[k].orEmpty()
+                            sb.appendLine(
+                                "PROP 0x%04X val=%s avail[%d]=%s".format(
+                                    k,
+                                    v?.let { "0x%x".format(it) } ?: "-",
+                                    av.size,
+                                    av.joinToString(",") { "0x%x".format(it) },
+                                ),
+                            )
+                        }
+                        // Test TouchAfPosition(type=3, x=3000, y=2000), DoAf(0x9154), AfCancel(0x9160)
+                        val rTouch3 = cam.rawOp(0x915B, 3, 3000, 2000)
+                        val rTouch1 = cam.rawOp(0x915B, 1, 3000, 2000)
+                        val rZoomPos = cam.rawOp(0x9159, 2500, 1500)
+                        val rDoAf = cam.rawOp(0x9154)
+                        delay(400)
+                        val rAfCancel = cam.rawOp(0x9160)
+                        val rHalfOn = cam.rawOp(0x9128, 1, 0)
+                        delay(300)
+                        val rHalfOff = cam.rawOp(0x9129, 1)
+                        sb.appendLine(
+                            "AF_PROBE touch3=0x%04x touch1=0x%04x zoomPos=0x%04x doAf=0x%04x afCancel=0x%04x halfOn=0x%04x halfOff=0x%04x"
+                                .format(rTouch3, rTouch1, rZoomPos, rDoAf, rAfCancel, rHalfOn, rHalfOff),
+                        )
+                        cam.stopLiveView()
+                        java.io.File(applicationContext.filesDir, "props_probe.txt").writeText(sb.toString())
+                        LinkBus.log("propsprobe: wrote ${sb.length} chars to files/props_probe.txt")
                     }
                     cam.close()
                 }
@@ -462,6 +538,7 @@ class LinkService : Service() {
                                     "joinwpa2" -> joinCameraNetwork(session, forceWpa2 = true)
                                     "liveprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeLive = true)
                                     "photoprobe" -> joinCameraNetwork(session, forceWpa2 = false, probePhotos = true)
+                                    "propsprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeProps = true)
                                     "leave" -> {
                                         cameraNetwork?.close()
                                         cameraNetwork = null
