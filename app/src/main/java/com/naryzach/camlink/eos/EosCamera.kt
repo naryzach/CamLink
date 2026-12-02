@@ -24,13 +24,19 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
 
     var model: String = ""
         private set
+    var deviceInfo: PtpIp.DeviceInfo? = null
+        private set
     var liveViewOn: Boolean = false
         private set
 
     /** Opens the session and remote mode. Throws if the camera refuses a step. */
     fun open() {
         val info = client.operation(PtpIp.OP_GET_DEVICE_INFO)
-        PtpIp.parseDeviceInfo(info.data)?.let { model = it.model }
+        PtpIp.parseDeviceInfo(info.data)?.let {
+            deviceInfo = it
+            model = it.model
+            log("device ops (${it.operations.size}): " + it.operations.filter { op -> op >= 0x9000 || op in 0x1004..0x100C }.joinToString(" ") { op -> "%04x".format(op) })
+        }
         require(client.operation(PtpIp.OP_OPEN_SESSION, SESSION_ID).ok) { "the camera refused to open a session" }
         require(client.operation(Eos.OP_SET_REMOTE_MODE, 5).ok) { "the camera refused remote mode" }
         require(client.operation(Eos.OP_SET_EVENT_MODE, 1).ok) { "the camera refused event mode" }
@@ -107,6 +113,22 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
 
     /** 1, 5 or 10 (times magnification). */
     fun zoom(level: Int): Boolean = client.operation(Eos.OP_ZOOM, level).ok
+
+    /** Read-only probe of storage IDs and object listing ops seen in EOS Utility captures (for building the Photos tab). */
+    fun probeStorage(out: (String) -> Unit) {
+        val idsReply = client.operation(0x1004) // GetStorageIDs
+        out("GetStorageIDs(0x1004) -> 0x%04x, ${idsReply.data.size}B hex=${com.naryzach.camlink.data.Hex.encode(idsReply.data.take(32).toByteArray())}".format(idsReply.code))
+        for (sid in listOf(0x10001, 0x20001)) {
+            val sinfo = client.operation(0x9102, sid) // EOS_GetStorageInfo
+            out("GetStorageInfo(0x%x) -> 0x%04x, ${sinfo.data.size}B".format(sid, sinfo.code))
+            if (sinfo.ok) {
+                val list73 = client.operation(0x9173, sid, 0, 0x200000)
+                out("0x9173(0x%x,0,2M) -> 0x%04x, ${list73.data.size}B head=${com.naryzach.camlink.data.Hex.encode(list73.data.take(64).toByteArray())}".format(sid, list73.code))
+                val handles = client.operation(0x1007, sid, 0, 0) // standard PTP GetObjectHandles
+                out("GetObjectHandles(0x1007,0x%x) -> 0x%04x, ${handles.data.size}B".format(sid, handles.code))
+            }
+        }
+    }
 
     override fun close() {
         runCatching { stopLiveView() }

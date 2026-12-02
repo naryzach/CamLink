@@ -50,9 +50,24 @@ data class LinkStatus(
     val connected: Boolean get() = phase == Phase.Connected || phase == Phase.WaitingForFix || phase == Phase.Sending
 }
 
+/** Result of asking the Bluetooth service to wake and join the camera's Wi-Fi network. */
+sealed interface WifiHandoffResult {
+    class Joined(val network: CameraNetwork) : WifiHandoffResult
+    class Failed(val reason: String) : WifiHandoffResult
+}
+
 /** Things the screen asks the service to do with the camera. */
 sealed interface CameraCommand {
     data object TakePhoto : CameraCommand
+
+    /** Wake the camera's Wi-Fi over Bluetooth, join it, and return the bound network. */
+    class AcquireWifi(
+        val onStatus: (String) -> Unit,
+        val result: kotlinx.coroutines.CompletableDeferred<WifiHandoffResult>,
+    ) : CameraCommand
+
+    /** Leave the camera's Wi-Fi network and tell the camera to switch its Wi-Fi off. */
+    data object ReleaseWifi : CameraCommand
 
     /** Research only (sent by the debug build's receiver): read everything readable and subscribe to everything that notifies. */
     data object DebugExplore : CameraCommand
@@ -60,7 +75,7 @@ sealed interface CameraCommand {
     /** Research only: write raw bytes to one of Canon's characteristics (the service is the characteristic id with 0000 as its last half). */
     class DebugWrite(val characteristic: java.util.UUID, val value: ByteArray) : CameraCommand
 
-    /** Research only: drive the camera's Wi-Fi hand-off by hand. [action] is "ap" (ask for the settings), "start", "startwpa3" or "stop". */
+    /** Research only: drive the camera's Wi-Fi hand-off by hand. [action] is "ap", "start", "startwpa2", "stop", "join", "joinwpa2", "leave". */
     class DebugWifi(val action: String) : CameraCommand
 }
 
@@ -76,6 +91,21 @@ object LinkBus {
 
     fun send(command: CameraCommand) {
         _commands.tryEmit(command)
+    }
+
+    /** Asks [LinkService] to wake and join the camera's Wi-Fi over Bluetooth. */
+    suspend fun acquireWifi(onStatus: (String) -> Unit = {}): WifiHandoffResult {
+        if (!_status.value.connected) {
+            return WifiHandoffResult.Failed("Camera is not connected over Bluetooth.")
+        }
+        val deferred = kotlinx.coroutines.CompletableDeferred<WifiHandoffResult>()
+        _commands.tryEmit(CameraCommand.AcquireWifi(onStatus, deferred))
+        return kotlinx.coroutines.withTimeoutOrNull(95_000) { deferred.await() }
+            ?: WifiHandoffResult.Failed("Timed out waiting for the camera's Wi-Fi.")
+    }
+
+    fun releaseWifi() {
+        _commands.tryEmit(CameraCommand.ReleaseWifi)
     }
 
     private val _nearby = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

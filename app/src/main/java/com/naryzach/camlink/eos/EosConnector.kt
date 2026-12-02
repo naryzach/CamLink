@@ -22,7 +22,28 @@ import javax.net.SocketFactory
  */
 object EosConnector {
     private const val SERVICE = "urn:schemas-canon-com:service:ICPO-WFTEOSSystemService:1"
+    private const val SMARTPHONE_SERVICE = "urn:schemas-canon-com:service:ICPO-SmartPhoneEOSSystemService:1"
     private const val DESCRIPTION_PORT = 49152
+    private const val UNPAIRED_TARGET_SUFFIX = "ffffffffffff"
+
+    /**
+     * Parses Canon's <X_targetId>uuid:...</X_targetId> from /upnp/CameraDevDesc.xml into PTP/IP wire GUID bytes.
+     * Canon formats the 16-byte GUID as little-endian {u32, u16, u16, u8[8]}, so the first three fields are reversed back.
+     * Returns null when absent or when the camera reports the unpaired sentinel (ending in FFFFFFFFFFFF).
+     */
+    fun parseTargetGuid(xml: String): ByteArray? {
+        val hex = Regex("<[^>]*X_targetId[^>]*>uuid:([0-9a-fA-F-]+)</[^>]*X_targetId>")
+            .find(xml)?.groupValues?.get(1)
+            ?.replace("-", "")
+            ?.lowercase()
+            ?.takeIf { it.length == 32 } ?: return null
+        if (hex.endsWith(UNPAIRED_TARGET_SUFFIX)) return null
+        return com.naryzach.camlink.data.Hex.decode(hex).apply {
+            reverse(0, 4)
+            reverse(4, 6)
+            reverse(6, 8)
+        }
+    }
 
     /**
      * Makes the phone use its Wi-Fi network for this app, even though that network has no internet (the camera's own network never does,
@@ -47,13 +68,20 @@ object EosConnector {
         context.applicationContext.getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null)
     }
 
+    /** Fetches /upnp/CameraDevDesc.xml over a raw socket (Android's HttpURLConnection rejects some Canon HTTP replies). */
+    fun fetchDescription(host: String, factory: SocketFactory = SocketFactory.getDefault(), log: (String) -> Unit = {}): String? = runCatching {
+        factory.createSocket().use { socket ->
+            socket.connect(InetSocketAddress(host, DESCRIPTION_PORT), 3_000)
+            socket.soTimeout = 3_000
+            socket.getOutputStream().write(
+                "GET /upnp/CameraDevDesc.xml HTTP/1.1\r\nUser-Agent: wsCDeviceDetector\r\nHost: $host:$DESCRIPTION_PORT\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".toByteArray(),
+            )
+            String(socket.getInputStream().readBytes(), Charsets.UTF_8)
+        }
+    }.onFailure { log("description fetch failed: ${it.javaClass.simpleName} ${it.message ?: ""}".trim()) }.getOrNull()
+
     /** True when [host] answers the Canon description page. */
-    fun isCanon(host: String): Boolean = runCatching {
-        val connection = URL("http://$host:$DESCRIPTION_PORT/upnp/CameraDevDesc.xml").openConnection()
-        connection.connectTimeout = 2_000
-        connection.readTimeout = 2_000
-        connection.getInputStream().use { String(it.readBytes()) }.contains("Canon", ignoreCase = true)
-    }.getOrDefault(false)
+    fun isCanon(host: String): Boolean = fetchDescription(host)?.contains("Canon", ignoreCase = true) == true
 
     /** The camera's address: [hint] if given, else the Wi-Fi gateway if that is a Canon camera, else whoever answers the Canon discovery search. */
     fun discover(context: Context, hint: String, timeoutMs: Int = 6_000, log: (String) -> Unit = {}): String? {
@@ -128,6 +156,60 @@ object EosConnector {
     sealed interface Result {
         class Connected(val camera: EosCamera) : Result
         class Failed(val reason: String) : Result
+    }
+
+    /**
+     * Connects to a camera on an already-joined [network] (from BLE Wi-Fi handoff): sends smartphone SSDP discovery,
+     * reads /upnp/CameraDevDesc.xml (decoding X_targetId when paired), then opens the PTP/IP + EOS session.
+     */
+    fun connectOverNetwork(
+        context: Context,
+        network: android.net.Network,
+        host: String,
+        fallbackGuid: ByteArray,
+        friendlyName: String = android.os.Build.MODEL.ifBlank { "CamLink" },
+        answerTimeoutMs: Int = 12_000,
+        log: (String) -> Unit = {},
+    ): Result {
+        val factory = network.socketFactory
+        // Send smartphone SSDP M-SEARCH so the camera knows the phone has arrived on its AP
+        runCatching {
+            val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+            val lock = runCatching { wifi?.createMulticastLock("camlink-ssdp")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
+            try {
+                val req = ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:3\r\nST:$SMARTPHONE_SERVICE\r\n\r\n").toByteArray()
+                val group = InetAddress.getByName("239.255.255.250")
+                DatagramSocket().use { sock ->
+                    sock.soTimeout = 1_200
+                    repeat(2) { sock.send(DatagramPacket(req, req.size, group, 1900)) }
+                    val buf = ByteArray(2048)
+                    val pkt = DatagramPacket(buf, buf.size)
+                    runCatching { sock.receive(pkt) }
+                }
+            } finally {
+                lock?.release()
+            }
+        }
+        val desc = fetchDescription(host, factory, log)
+        val guid = desc?.let(::parseTargetGuid) ?: fallbackGuid
+        Thread.sleep(1_500)
+        val client = PtpIpClient(factory, host, log = log)
+        return try {
+            when (val hello = client.connect(guid, friendlyName, answerTimeoutMs = answerTimeoutMs)) {
+                is PtpIpClient.Connected.Refused -> {
+                    client.close()
+                    Result.Failed("The camera refused the Wi-Fi connection (reason ${hello.reason}).")
+                }
+                is PtpIpClient.Connected.Yes -> {
+                    val camera = EosCamera(client, log)
+                    camera.open()
+                    Result.Connected(camera)
+                }
+            }
+        } catch (e: Exception) {
+            client.close()
+            Result.Failed("Could not talk to the camera at $host: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+        }
     }
 
     /** One go at the whole introduction. Blocks for up to [answerTimeoutMs] waiting for the camera's answer; the caller retries. */

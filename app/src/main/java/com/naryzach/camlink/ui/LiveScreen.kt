@@ -103,9 +103,8 @@ fun LiveScreen(onClose: () -> Unit) {
                 StatusBlock(ui.message, busy = false)
                 Button(onClick = { LiveController.disconnect(); LiveController.connect(context) }, modifier = Modifier.fillMaxWidth()) { Text("Try again") }
                 Text(
-                    "1. On the camera, open its Wi-Fi connection to a computer (EOS Utility) in access-point mode. It shows a network name and password.\n" +
-                        "2. On the phone, join that network in Android's Wi-Fi settings. If Android says it has no internet, keep it connected anyway.\n" +
-                        "3. Come back here and tap Try again. The camera should say \"start EOS Utility on the computer\" while it waits.",
+                    "When Bluetooth is connected, CamLink wakes and joins the camera's Wi-Fi automatically. " +
+                        "Make sure the camera is awake on the shooting screen and CamLink is excluded from any VPN (such as Tailscale split tunneling).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -55,11 +55,18 @@ object LiveController {
         job = scope.launch { session(app) }
     }
 
+    private var usedBleHandoff = false
+
     fun disconnect() {
         job?.cancel()
         job = null
         queue.clear()
-        appContext?.let { EosConnector.release(it) }
+        if (usedBleHandoff) {
+            usedBleHandoff = false
+            LinkBus.releaseWifi()
+        } else {
+            appContext?.let { EosConnector.release(it) }
+        }
         _ui.value = UiState()
     }
 
@@ -107,9 +114,27 @@ object LiveController {
         var searchStarted = System.currentTimeMillis()
         while (currentCoroutineContext().isActive) {
             attempt++
-            _ui.update { it.copy(phase = Phase.Connecting, message = if (attempt == 1) "Looking for the camera…" else "Looking for the camera… (try $attempt)") }
             val result = try {
-                EosConnector.connect(context, CameraPrefs.current.cameraIp, guid(), "CamLink", log = ::log)
+                val ipHint = CameraPrefs.current.cameraIp.trim()
+                if (ipHint.isEmpty() && LinkBus.status.value.connected) {
+                    _ui.update { it.copy(phase = Phase.Connecting, message = "Waking camera Wi-Fi…") }
+                    when (val wifi = LinkBus.acquireWifi { status -> _ui.update { it.copy(phase = Phase.Connecting, message = status) } }) {
+                        is com.naryzach.camlink.link.WifiHandoffResult.Joined -> {
+                            usedBleHandoff = true
+                            _ui.update { it.copy(phase = Phase.Connecting, message = "Opening camera session…") }
+                            EosConnector.connectOverNetwork(context, wifi.network.network, wifi.network.host, guid(), log = ::log)
+                        }
+                        is com.naryzach.camlink.link.WifiHandoffResult.Failed -> {
+                            log("BLE Wi-Fi handoff: ${wifi.reason}")
+                            // fall back to checking if the phone is already on the camera's Wi-Fi
+                            _ui.update { it.copy(phase = Phase.Connecting, message = wifi.reason) }
+                            EosConnector.Result.Failed(wifi.reason)
+                        }
+                    }
+                } else {
+                    _ui.update { it.copy(phase = Phase.Connecting, message = if (attempt == 1) "Looking for the camera…" else "Looking for the camera… (try $attempt)") }
+                    EosConnector.connect(context, ipHint, guid(), "CamLink", log = ::log)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -127,7 +152,7 @@ object LiveController {
                 is EosConnector.Result.Failed -> {
                     lastReason = result.reason
                     log("try $attempt: ${result.reason}")
-                    if (System.currentTimeMillis() - searchStarted > GIVE_UP_AFTER_MS) {
+                    if (attempt >= 3 || System.currentTimeMillis() - searchStarted > GIVE_UP_AFTER_MS) {
                         _ui.value = UiState(phase = Phase.Failed, message = lastReason)
                         return
                     }

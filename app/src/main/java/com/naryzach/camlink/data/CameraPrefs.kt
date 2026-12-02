@@ -42,8 +42,8 @@ data class Settings(
     val eosGuid: String = "",
     /** The camera's address on the network, if it cannot be found automatically. */
     val cameraIp: String = "",
-    /** Reconnect the way Camera Connect does (see [com.naryzach.camlink.canon.CanonSession]); off until proven on the real camera. */
-    val initPath: Boolean = false,
+    /** Reconnect the way Camera Connect does (see [com.naryzach.camlink.canon.CanonSession]); verified on EOS R6 Mark II. */
+    val initPath: Boolean = true,
 ) {
     companion object {
         val INTERVALS = listOf(5, 10, 30, 60)
@@ -98,7 +98,7 @@ object CameraPrefs {
             wifiPass = prefs.getString("wifi_pass", "") ?: "",
             eosGuid = prefs.getString("eos_guid", "") ?: "",
             cameraIp = prefs.getString("camera_ip", "") ?: "",
-            initPath = prefs.getBoolean("init_path", false),
+            initPath = prefs.getBoolean("init_path", true),
         )
     }
 

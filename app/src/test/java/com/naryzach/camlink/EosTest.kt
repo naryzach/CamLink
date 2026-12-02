@@ -110,6 +110,15 @@ class EosTest {
         assertEquals("0c0000001cd1000004000000", Hex.encode(Eos.setPropPayload(Eos.PROP_CAPTURE_DEST, Eos.DEST_PC)))
     }
 
+    @Test
+    fun `parses canon X_targetId uuid in little-endian guid field order`() {
+        val xml = """<root><ns:X_targetId xmlns:ns="urn:schemas-canon-com:schema-upnp">uuid:B663FE5A-1772-0444-9844-4615D7CF4C02</ns:X_targetId></root>"""
+        val guid = com.naryzach.camlink.eos.EosConnector.parseTargetGuid(xml)!!
+        assertEquals("5afe63b67217440498444615d7cf4c02", Hex.encode(guid))
+        val unpaired = """<root><ns:X_targetId>uuid:00000000-0000-0000-0001-FFFFFFFFFFFF</ns:X_targetId></root>"""
+        assertNull(com.naryzach.camlink.eos.EosConnector.parseTargetGuid(unpaired))
+    }
+
     // ---- a whole session against a pretend camera ----
 
     @Test

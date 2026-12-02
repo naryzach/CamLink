@@ -65,57 +65,112 @@ class LinkService : Service() {
     /**
      * Camera Connect's whole Wi-Fi hand-off, with nothing typed: ask the camera (over Bluetooth) for its network name and password, tell it to start
      * the network, wait the time it asked for, join with the exact hardware address, and send this app's traffic over that network.
-     * Research version: it logs each step and then tries the camera's PTP/IP port. Needs Android's "allow this app to connect" tap the first time
-     * (only while CamLink is on the screen) and CamLink left out of any VPN (a VPN that does not let apps bypass it blocks this).
+     * Needs Android's "allow this app to connect" tap the first time (only while CamLink is on the screen) and CamLink left out of any non-bypassable VPN.
      */
-    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false) {
-        // wait until reconnect has sent "saying success", otherwise the camera silently ignores START
+    private suspend fun acquireCameraWifi(
+        session: CanonSession,
+        forceWpa2: Boolean = false,
+        onStatus: (String) -> Unit = {},
+    ): WifiHandoffResult {
+        cameraNetwork?.let { existing ->
+            existing.bindProcess()
+            return WifiHandoffResult.Joined(existing)
+        }
+        onStatus("Waiting for Bluetooth camera link…")
         val ready = kotlinx.coroutines.withTimeoutOrNull(8_000) {
             session.stage.first { it == CanonSession.Stage.Paired || it == CanonSession.Stage.LocationOn }
-        }
-        if (ready == null) {
-            LinkBus.log("join: camera session did not finish connecting in time")
-            return
-        }
-        // the camera answers the settings request once per connection, so use what it told us when the connection was set up
+        } ?: return WifiHandoffResult.Failed("Camera Bluetooth session did not finish connecting in time.")
+
         val ap = session.wifi.lastAccessPoint?.takeIf { it.hasCredentials } ?: session.wifi.requestAccessPoint()
         if (ap == null || !ap.hasCredentials) {
-            LinkBus.log("join: the camera gave no network name/password (it must have been paired through Camera Connect)")
-            return
+            return WifiHandoffResult.Failed("Camera gave no Wi-Fi credentials over Bluetooth.")
         }
         val wifiManager = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
         val phoneWpa3 = runCatching { wifiManager?.isWpa3SaeSupported == true }.getOrDefault(false)
         val useWpa3 = !forceWpa2 && phoneWpa3 && (com.naryzach.camlink.canon.CanonProtocol.WIFI_SECURITY_WPA3 in ap.securityTypes)
+
+        onStatus("Waking camera Wi-Fi…")
         // plain 01 starts the camera's default (WPA3 on R6 II); 04 09 00 00 00 explicitly asks for security type 9 (WPA2-PSK)
-        val started = session.wifi.start(wpa2 = !useWpa3)
-        LinkBus.log("join: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started")
-        if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) return
+        var started = session.wifi.start(wpa2 = !useWpa3)
+        if (started is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused && started.subCode == 7) {
+            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); retrying in 3 s")
+            onStatus("Camera Wi-Fi busy, retrying…")
+            delay(3_000)
+            started = session.wifi.start(wpa2 = !useWpa3)
+        }
+        LinkBus.log("wifi handoff: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started")
+        if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
+            val detail = when (started) {
+                is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused ->
+                    "Camera refused to start Wi-Fi (busy, code ${started.subCode}). Make sure the camera is on the shooting screen."
+                else -> "Camera did not answer the Wi-Fi start request."
+            }
+            return WifiHandoffResult.Failed(detail)
+        }
         delay(ap.waitMs.toLong())
-        cameraNetwork?.close()
+        onStatus("Joining ${ap.ssid}…")
         val joined = CameraWifi.join(
-            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("join: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
+            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
             fallbackToWpa2 = false,
         )
         if (joined == null) {
-            LinkBus.log("join: the phone could not join '${ap.ssid}'")
+            LinkBus.log("wifi handoff: phone could not join '${ap.ssid}'")
             session.wifi.stop()
-            return
+            return WifiHandoffResult.Failed("Phone could not join ${ap.ssid}. Make sure CamLink is excluded from any VPN.")
         }
         cameraNetwork = joined
         val bound = joined.bindProcess()
-        LinkBus.log("join: joined, camera at ${joined.host}, whole-app binding: $bound")
-        val open = kotlinx.coroutines.withContext(Dispatchers.IO) {
-            runCatching {
-                joined.network.socketFactory.createSocket().use { socket ->
-                    socket.connect(java.net.InetSocketAddress(joined.host, 15740), 4_000)
-                    true
+        LinkBus.log("wifi handoff: joined ${ap.ssid}, camera at ${joined.host}, bound=$bound")
+        return WifiHandoffResult.Joined(joined)
+    }
+
+    private suspend fun releaseCameraWifi(session: CanonSession?) {
+        cameraNetwork?.close()
+        cameraNetwork = null
+        val stopped = session?.wifi?.stop()
+        LinkBus.log("wifi handoff: released network, stop=$stopped")
+    }
+
+    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false, probeLive: Boolean = false) {
+        val result = acquireCameraWifi(session, forceWpa2 = forceWpa2)
+        if (result !is WifiHandoffResult.Joined) {
+            LinkBus.log("join: ${(result as WifiHandoffResult.Failed).reason}")
+            return
+        }
+        val joined = result.network
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val guidHex = CameraPrefs.current.eosGuid
+            val fallback = if (guidHex.length == 32) com.naryzach.camlink.data.Hex.decode(guidHex) else ByteArray(16) { (it + 1).toByte() }
+            when (val res = com.naryzach.camlink.eos.EosConnector.connectOverNetwork(applicationContext, joined.network, joined.host, fallback, log = { LinkBus.log("join: $it") })) {
+                is com.naryzach.camlink.eos.EosConnector.Result.Connected -> {
+                    val cam = res.camera
+                    LinkBus.log("join: EOS session OPEN! model=${cam.model}, props=${cam.props.value.size}")
+                    if (probeLive) {
+                        val clk = cam.setClock(System.currentTimeMillis() / 1000)
+                        LinkBus.log("liveprobe: clock=$clk")
+                        val lv = cam.startLiveView()
+                        LinkBus.log("liveprobe: startLiveView=$lv")
+                        var gotFrame = 0
+                        for (i in 1..15) {
+                            delay(150)
+                            val jpg = cam.liveViewFrame()
+                            if (jpg != null) {
+                                gotFrame = jpg.size
+                                LinkBus.log("liveprobe: frame #$i = ${jpg.size} bytes")
+                                break
+                            }
+                        }
+                        if (gotFrame == 0) LinkBus.log("liveprobe: no frame in 15 tries")
+                        cam.stopLiveView()
+                        // Inspect storage & object listing opcodes safely (read-only PTP queries)
+                        cam.probeStorage { LinkBus.log("liveprobe: $it") }
+                    }
+                    cam.close()
                 }
-            }.getOrElse {
-                LinkBus.log("join: connecting to ${joined.host}:15740 failed: ${it.javaClass.simpleName} ${it.message ?: ""}")
-                false
+                is com.naryzach.camlink.eos.EosConnector.Result.Failed -> LinkBus.log("join: ${res.reason}")
             }
         }
-        LinkBus.log("join: camera's PTP/IP port open: $open")
+        releaseCameraWifi(session)
     }
 
     override fun onCreate() {
@@ -177,6 +232,8 @@ class LinkService : Service() {
     }
 
     override fun onDestroy() {
+        cameraNetwork?.close()
+        cameraNetwork = null
         scope.cancel()
         // "Pair again" is a message the user still has to see after the service has gone
         if (LinkBus.status.value.phase != Phase.NeedsRepair) LinkBus.setPhase(Phase.Off)
@@ -315,6 +372,15 @@ class LinkService : Service() {
                                 val ok = session.takePhoto()
                                 LinkBus.log(if (ok) "shutter: photo requested" else "shutter: the camera did not take it")
                             }
+                            is CameraCommand.AcquireWifi -> launch {
+                                val res = try {
+                                    acquireCameraWifi(session, onStatus = command.onStatus)
+                                } catch (e: Exception) {
+                                    WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+                                }
+                                command.result.complete(res)
+                            }
+                            CameraCommand.ReleaseWifi -> launch { releaseCameraWifi(session) }
                             CameraCommand.DebugExplore -> gatt.explore()
                             is CameraCommand.DebugWifi -> launch {
                                 when (command.action) {
@@ -341,6 +407,7 @@ class LinkService : Service() {
                                     "stop" -> LinkBus.log("debug wifi stop: ${session.wifi.stop()}")
                                     "join" -> joinCameraNetwork(session, forceWpa2 = false)
                                     "joinwpa2" -> joinCameraNetwork(session, forceWpa2 = true)
+                                    "liveprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeLive = true)
                                     "leave" -> {
                                         cameraNetwork?.close()
                                         cameraNetwork = null
@@ -384,10 +451,6 @@ class LinkService : Service() {
             CanonSession.Stage.Paired -> {
                 if (!camera.paired) CameraPrefs.update { s -> s.copy(camera = s.camera?.copy(paired = true)) }
                 gatt.saveBattery()
-                if (!explored) {
-                    explored = true // once per app start is plenty
-                    scope.launch { gatt.explore() } // research: log everything the camera offers (see AndroidGatt.explore)
-                }
                 if (!session.locationOn.value) LinkBus.setPhase(Phase.Connected)
             }
             CanonSession.Stage.LocationOn -> Unit // the location pump takes over
