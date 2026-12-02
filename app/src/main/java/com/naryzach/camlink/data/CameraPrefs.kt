@@ -1,0 +1,130 @@
+package com.naryzach.camlink.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.naryzach.camlink.canon.PhoneIdentity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** The camera this phone is paired with. */
+data class SavedCamera(
+    /** Bluetooth address, upper case. */
+    val address: String,
+    val name: String,
+    /** The companion-device association the system keeps for this camera. */
+    val associationId: Int,
+    /** The 16 random bytes that tell the camera which phone this is (hex). Never changes for a pairing. */
+    val idHex: String,
+    /** True once the camera has shown its "pair with this phone?" prompt and the user pressed OK. */
+    val paired: Boolean,
+) {
+    fun identity(): PhoneIdentity = PhoneIdentity.fromId(Hex.decode(idHex))
+}
+
+data class Settings(
+    /** The user's switch: connect to the camera and send location whenever possible. */
+    val keepOn: Boolean = false,
+    val camera: SavedCamera? = null,
+    val intervalSec: Int = 10,
+    /** True = GPS (accurate, more battery); false = the phone's balanced mode (Wi-Fi/cell when it can). */
+    val precise: Boolean = true,
+    /** A short vibration when GPS reaches the camera again after it was asleep or off. */
+    val buzz: Boolean = true,
+    /** Link and GPS rested on purpose (battery) until the user resumes. Survives restarts. */
+    val paused: Boolean = false,
+    /** Keep the camera's clock in step with the phone (applies once the clock protocol is known; see the Settings screen). */
+    val autoTime: Boolean = true,
+    /** The camera's own Wi-Fi network (the one its screen shows for "EOS Utility"/smartphone connection). */
+    val wifiSsid: String = "",
+    val wifiPass: String = "",
+    /** Our pairing ID for the camera's Wi-Fi (16 bytes, hex). Made once; the camera remembers it. */
+    val eosGuid: String = "",
+    /** The camera's address on the network, if it cannot be found automatically. */
+    val cameraIp: String = "",
+    /** Reconnect the way Camera Connect does (see [com.naryzach.camlink.canon.CanonSession]); off until proven on the real camera. */
+    val initPath: Boolean = false,
+) {
+    companion object {
+        val INTERVALS = listOf(5, 10, 30, 60)
+    }
+}
+
+object Hex {
+    fun encode(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    fun decode(hex: String): ByteArray = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+}
+
+/** Settings in SharedPreferences, readable from anywhere (service, receivers, UI) as a flow. Call [init] once, in Application. */
+object CameraPrefs {
+    private lateinit var prefs: SharedPreferences
+    private val _settings = MutableStateFlow(Settings())
+    val settings: StateFlow<Settings> = _settings.asStateFlow()
+
+    val current: Settings get() = _settings.value
+
+    fun init(context: Context) {
+        prefs = context.applicationContext.getSharedPreferences("camlink", Context.MODE_PRIVATE)
+        _settings.value = read()
+    }
+
+    @Synchronized
+    fun update(change: (Settings) -> Settings) {
+        val next = change(_settings.value)
+        write(next)
+        _settings.value = next
+    }
+
+    private fun read(): Settings {
+        val address = prefs.getString("camera_address", null)
+        val camera = address?.let {
+            SavedCamera(
+                address = it,
+                name = prefs.getString("camera_name", null) ?: "Canon camera",
+                associationId = prefs.getInt("camera_association", -1),
+                idHex = prefs.getString("camera_id", null) ?: return@let null,
+                paired = prefs.getBoolean("camera_paired", false),
+            )
+        }
+        return Settings(
+            keepOn = prefs.getBoolean("keep_on", false),
+            camera = camera,
+            intervalSec = prefs.getInt("interval_sec", 10).takeIf { it in Settings.INTERVALS } ?: 10,
+            precise = prefs.getBoolean("precise", true),
+            buzz = prefs.getBoolean("buzz", true),
+            paused = prefs.getBoolean("paused", false),
+            autoTime = prefs.getBoolean("auto_time", true),
+            wifiSsid = prefs.getString("wifi_ssid", "") ?: "",
+            wifiPass = prefs.getString("wifi_pass", "") ?: "",
+            eosGuid = prefs.getString("eos_guid", "") ?: "",
+            cameraIp = prefs.getString("camera_ip", "") ?: "",
+            initPath = prefs.getBoolean("init_path", false),
+        )
+    }
+
+    private fun write(s: Settings) {
+        prefs.edit().apply {
+            putBoolean("keep_on", s.keepOn)
+            putInt("interval_sec", s.intervalSec)
+            putBoolean("precise", s.precise)
+            putBoolean("buzz", s.buzz)
+            putBoolean("paused", s.paused)
+            putBoolean("auto_time", s.autoTime)
+            putString("wifi_ssid", s.wifiSsid)
+            putString("wifi_pass", s.wifiPass)
+            putString("eos_guid", s.eosGuid)
+            putString("camera_ip", s.cameraIp)
+            putBoolean("init_path", s.initPath)
+            val camera = s.camera
+            if (camera == null) {
+                remove("camera_address"); remove("camera_name"); remove("camera_association"); remove("camera_id"); remove("camera_paired")
+            } else {
+                putString("camera_address", camera.address)
+                putString("camera_name", camera.name)
+                putInt("camera_association", camera.associationId)
+                putString("camera_id", camera.idHex)
+                putBoolean("camera_paired", camera.paired)
+            }
+        }.apply()
+    }
+}

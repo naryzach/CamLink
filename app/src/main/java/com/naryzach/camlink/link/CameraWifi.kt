@@ -1,0 +1,85 @@
+package com.naryzach.camlink.link
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiNetworkSpecifier
+import kotlinx.coroutines.CompletableDeferred
+import java.io.Closeable
+import java.net.Inet4Address
+
+/** The phone's connection to the camera's own Wi-Fi network. Closing it lets the phone go back to its normal network. */
+class CameraNetwork(val network: Network, val host: String, private val manager: ConnectivityManager, private val callback: ConnectivityManager.NetworkCallback) : Closeable {
+    /** Sends everything this app does over the camera's network (the fallback when a socket cannot be bound to it one by one). */
+    fun bindProcess(): Boolean = manager.bindProcessToNetwork(network)
+
+    override fun close() {
+        runCatching { manager.bindProcessToNetwork(null) }
+        runCatching { manager.unregisterNetworkCallback(callback) }
+    }
+}
+
+object CameraWifi {
+    /** What Canon cameras use as their own address when they host the network. */
+    const val DEFAULT_CAMERA_ADDRESS = "192.168.1.1"
+
+    /**
+     * Joins [ssid]. Android shows its own "connect to this network?" box the first time. Tries WPA3 first (the camera advertises WPA3-Personal)
+     * and then WPA2. Null when the phone could not join in [timeoutMs] (wrong password, out of range, or the user said no).
+     */
+    suspend fun join(
+        context: Context,
+        ssid: String,
+        passphrase: String,
+        timeoutMs: Int = 60_000,
+        log: (String) -> Unit = {},
+        /** The camera's hardware address (as its Bluetooth answer gives it). Camera Connect pins it, which also makes Android remember the approval. */
+        bssid: String? = null,
+        /** Camera Connect sends WPA3 when the camera lists type 9 and the phone supports it; WPA2 is the fallback. */
+        wpa3First: Boolean = true,
+        /** After a WPA3 attempt that found nothing, also try WPA2 (the old behaviour). Camera Connect does not: it waits for the one request. */
+        fallbackToWpa2: Boolean = true,
+    ): CameraNetwork? {
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val modes = if (wpa3First) (if (fallbackToWpa2) listOf(true, false) else listOf(true)) else listOf(false)
+        for (wpa3 in modes) {
+            val specifier = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
+                if (wpa3) setWpa3Passphrase(passphrase) else setWpa2Passphrase(passphrase)
+                if (!bssid.isNullOrBlank()) runCatching { setBssid(android.net.MacAddress.fromString(bssid)) }
+            }.build()
+            // the camera's network has no internet; without this Android would drop it as "useless"
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier)
+                .build()
+            val result = CompletableDeferred<Network?>()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    result.complete(network)
+                }
+
+                override fun onUnavailable() {
+                    result.complete(null)
+                }
+            }
+            log("joining $ssid (${if (wpa3) "WPA3" else "WPA2"})")
+            manager.requestNetwork(request, callback, timeoutMs)
+            val network = result.await()
+            if (network != null) {
+                val host = gatewayOf(manager, network) ?: DEFAULT_CAMERA_ADDRESS
+                log("joined; the camera is at $host")
+                return CameraNetwork(network, host, manager, callback)
+            }
+            runCatching { manager.unregisterNetworkCallback(callback) }
+        }
+        return null
+    }
+
+    private fun gatewayOf(manager: ConnectivityManager, network: Network): String? {
+        val routes = manager.getLinkProperties(network)?.routes ?: return null
+        return routes.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+    }
+}

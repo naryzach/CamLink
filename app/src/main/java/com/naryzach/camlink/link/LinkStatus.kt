@@ -1,0 +1,111 @@
+package com.naryzach.camlink.link
+
+import android.util.Log
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.time.LocalTime
+
+/** Where the link to the camera is, in the words the screen and the notification use. */
+enum class Phase(val title: String, val hint: String) {
+    Off("Off", "Turn on Keep GPS on to connect to the camera."),
+    Paused("Paused", "Bluetooth and GPS are off so the camera can sleep and the phone rests. Resume when you start shooting."),
+    NoCamera("No camera paired", "Pair your camera to get started."),
+    BluetoothOff("Bluetooth is off", "Turn Bluetooth on. The link resumes by itself."),
+    NeedsPermission("Permission needed", "Open Setup below and allow what is missing."),
+    Searching("Looking for your camera", "Make sure the camera is on."),
+    Waiting("Waiting for your camera", "Turn the camera on. It connects by itself, even with the screen off."),
+    Connecting("Connecting", "Talking to the camera."),
+    ConfirmOnCamera("Confirm on the camera", "Press OK when the camera asks to pair with this phone."),
+    Connected("Connected", "Waiting for the camera to ask for location. If it never does, turn on location info in the camera's Bluetooth settings."),
+    WaitingForFix("Waiting for GPS", "Looking for a position fix. It helps to be outside."),
+    Sending("Sending GPS to the camera", ""),
+    NeedsRepair("Pair again", "The camera does not know this phone any more."),
+}
+
+class SentFix(
+    val latitude: Double,
+    val longitude: Double,
+    val altitudeM: Double,
+    val accuracyM: Float?,
+    /** SystemClock.elapsedRealtime() when it was written to the camera. */
+    val atElapsedMs: Long,
+)
+
+data class LinkStatus(
+    val phase: Phase = Phase.Off,
+    /** Overrides the phase's hint when there is something more specific to say. */
+    val message: String = "",
+    val sentCount: Int = 0,
+    val lastSent: SentFix? = null,
+    val log: List<String> = emptyList(),
+) {
+    val detail: String get() = message.ifEmpty { phase.hint }
+
+    /** True while there is a working link to the camera, so a command can reach it. */
+    val connected: Boolean get() = phase == Phase.Connected || phase == Phase.WaitingForFix || phase == Phase.Sending
+}
+
+/** Things the screen asks the service to do with the camera. */
+sealed interface CameraCommand {
+    data object TakePhoto : CameraCommand
+
+    /** Research only (sent by the debug build's receiver): read everything readable and subscribe to everything that notifies. */
+    data object DebugExplore : CameraCommand
+
+    /** Research only: write raw bytes to one of Canon's characteristics (the service is the characteristic id with 0000 as its last half). */
+    class DebugWrite(val characteristic: java.util.UUID, val value: ByteArray) : CameraCommand
+
+    /** Research only: drive the camera's Wi-Fi hand-off by hand. [action] is "ap" (ask for the settings), "start", "startwpa3" or "stop". */
+    class DebugWifi(val action: String) : CameraCommand
+}
+
+/** The one place the service writes what it is doing and the screen and notification read it. */
+object LinkBus {
+    private val _status = MutableStateFlow(LinkStatus())
+    val status: StateFlow<LinkStatus> = _status.asStateFlow()
+
+    private val _commands = MutableSharedFlow<CameraCommand>(extraBufferCapacity = 4)
+
+    /** Commands for the camera; the service listens only while it has a link, so a command with no link is dropped. */
+    val commands: SharedFlow<CameraCommand> = _commands.asSharedFlow()
+
+    fun send(command: CameraCommand) {
+        _commands.tryEmit(command)
+    }
+
+    private val _nearby = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** Fires when Android reports that the camera has appeared (switched on or woken up). */
+    val nearby: SharedFlow<Unit> = _nearby.asSharedFlow()
+
+    fun cameraNearby() {
+        _nearby.tryEmit(Unit)
+    }
+
+    fun setPhase(phase: Phase, message: String = "") {
+        if (_status.value.phase != phase) log("state: ${phase.title}")
+        _status.update { it.copy(phase = phase, message = message) }
+    }
+
+    fun sent(fix: SentFix) {
+        _status.update { it.copy(phase = Phase.Sending, message = "", lastSent = fix, sentCount = it.sentCount + 1) }
+    }
+
+    /** Where log lines are also written, so a run survives the phone losing its debugging connection. Set once by the Application. */
+    @Volatile
+    var fileSink: ((String) -> Unit)? = null
+
+    fun log(line: String) {
+        Log.i("CamLink", line)
+        val stamped = "${LocalTime.now().withNano(0)}  $line"
+        _status.update { it.copy(log = (it.log + stamped).takeLast(MAX_LOG_LINES)) }
+        fileSink?.invoke(stamped)
+    }
+
+    private const val MAX_LOG_LINES = 80
+}

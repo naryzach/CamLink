@@ -1,0 +1,160 @@
+package com.naryzach.camlink.eos
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
+import com.naryzach.camlink.ptp.PtpIpClient
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URI
+import java.net.URL
+import javax.net.SocketFactory
+
+/**
+ * Finds a Canon camera on the phone's current network and introduces CamLink to it, the way Canon's EOS Utility does (seen in a packet capture):
+ * UPnP discovery, then the camera's description page fetched by "wsCDeviceDetector", then the PTP/IP hello. Without the description fetch the
+ * camera keeps asking for "EOS Utility on the computer" and ignores the hello.
+ */
+object EosConnector {
+    private const val SERVICE = "urn:schemas-canon-com:service:ICPO-WFTEOSSystemService:1"
+    private const val DESCRIPTION_PORT = 49152
+
+    /**
+     * Makes the phone use its Wi-Fi network for this app, even though that network has no internet (the camera's own network never does,
+     * and Android would otherwise send everything over mobile data). Returns the network's gateway: on the camera's own network that IS the camera.
+     */
+    @Suppress("DEPRECATION")
+    fun bindToWifi(context: Context, log: (String) -> Unit = {}): String? {
+        val manager = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
+        val wifi = manager.allNetworks.firstOrNull { manager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+        if (wifi == null) {
+            log("the phone is not connected to a Wi-Fi network")
+            return null
+        }
+        val bound = manager.bindProcessToNetwork(wifi)
+        val gateway = manager.getLinkProperties(wifi)?.routes?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway?.hostAddress
+        log("using the Wi-Fi network (bound: $bound), gateway $gateway")
+        return gateway
+    }
+
+    /** Gives the phone's other networks back to the app. */
+    fun release(context: Context) {
+        context.applicationContext.getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null)
+    }
+
+    /** True when [host] answers the Canon description page. */
+    fun isCanon(host: String): Boolean = runCatching {
+        val connection = URL("http://$host:$DESCRIPTION_PORT/upnp/CameraDevDesc.xml").openConnection()
+        connection.connectTimeout = 2_000
+        connection.readTimeout = 2_000
+        connection.getInputStream().use { String(it.readBytes()) }.contains("Canon", ignoreCase = true)
+    }.getOrDefault(false)
+
+    /** The camera's address: [hint] if given, else the Wi-Fi gateway if that is a Canon camera, else whoever answers the Canon discovery search. */
+    fun discover(context: Context, hint: String, timeoutMs: Int = 6_000, log: (String) -> Unit = {}): String? {
+        if (hint.isNotBlank()) return hint.trim()
+        bindToWifi(context, log)?.let { gateway ->
+            if (isCanon(gateway)) {
+                log("the camera is the Wi-Fi gateway: $gateway")
+                return gateway
+            }
+        }
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        // Android drops incoming multicast to save battery unless an app holds this lock
+        val lock = runCatching { wifi?.createMulticastLock("camlink-ssdp")?.apply { setReferenceCounted(false); acquire() } }.getOrNull()
+        // One socket per local address, so the search goes out on every network the phone has (home Wi-Fi, the camera's network, or its own hotspot)
+        val sockets = localAddresses().mapNotNull { address ->
+            runCatching { DatagramSocket(InetSocketAddress(address, 0)).also { it.soTimeout = 150 } }.getOrNull()
+        }
+        try {
+            val request = ("M-SEARCH * HTTP/1.1\r\nHost:239.255.255.250:1900\r\nMan:\"ssdp:discover\"\r\nMX:3\r\nST:$SERVICE\r\n\r\n").toByteArray()
+            val group = InetAddress.getByName("239.255.255.250")
+            sockets.forEach { socket -> repeat(2) { runCatching { socket.send(DatagramPacket(request, request.size, group, 1900)) } } }
+            val end = System.currentTimeMillis() + timeoutMs
+            val buffer = ByteArray(2048)
+            while (System.currentTimeMillis() < end) {
+                for (socket in sockets) {
+                    val packet = DatagramPacket(buffer, buffer.size)
+                    try {
+                        socket.receive(packet)
+                    } catch (e: java.net.SocketTimeoutException) {
+                        continue
+                    }
+                    val text = String(packet.data, 0, packet.length, Charsets.ISO_8859_1)
+                    val location = text.lineSequence().firstOrNull { it.startsWith("LOCATION:", ignoreCase = true) }?.substringAfter(':')?.trim() ?: continue
+                    if (!text.contains("Canon", ignoreCase = true)) continue
+                    val host = runCatching { URI(location).host }.getOrNull() ?: packet.address.hostAddress
+                    log("found a Canon camera at $host")
+                    return host
+                }
+            }
+        } finally {
+            sockets.forEach { runCatching { it.close() } }
+            lock?.release()
+        }
+        return null
+    }
+
+    /** The phone's own private IPv4 addresses, one per network it is on. */
+    private fun localAddresses(): List<InetAddress> = runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces().toList()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList() }
+            .filter { it is Inet4Address && it.isSiteLocalAddress }
+    }.getOrDefault(emptyList())
+
+    /** Fetches the description page three times, as EOS Utility's detector does. The camera uses this to notice that a computer is looking for it. */
+    fun describe(host: String, log: (String) -> Unit = {}) {
+        repeat(3) {
+            // a plain socket, because the camera's reply is not always accepted by Android's HTTP classes
+            runCatching {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(host, DESCRIPTION_PORT), 3_000)
+                    socket.soTimeout = 3_000
+                    socket.getOutputStream().write(
+                        "GET /upnp/CameraDevDesc.xml HTTP/1.1\r\nUser-Agent: wsCDeviceDetector\r\nHost: $host:$DESCRIPTION_PORT\r\nCache-Control: no-cache\r\n\r\n".toByteArray(),
+                    )
+                    socket.getInputStream().readBytes()
+                }
+            }.onFailure { log("description fetch failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    sealed interface Result {
+        class Connected(val camera: EosCamera) : Result
+        class Failed(val reason: String) : Result
+    }
+
+    /** One go at the whole introduction. Blocks for up to [answerTimeoutMs] waiting for the camera's answer; the caller retries. */
+    fun connect(context: Context, hint: String, guid: ByteArray, name: String, answerTimeoutMs: Int = 15_000, log: (String) -> Unit = {}): Result {
+        val host = discover(context, hint, timeoutMs = 3_000, log = log)
+            ?: return Result.Failed(
+                "No camera found. On the camera, choose its Wi-Fi \"connect to a computer (EOS Utility)\" screen, then join the network it shows in Android's Wi-Fi settings " +
+                    "(keep it connected even though it has no internet), and tap Try again.",
+            )
+        describe(host, log)
+        Thread.sleep(2_000)
+        val client = PtpIpClient(SocketFactory.getDefault(), host, log = log)
+        return try {
+            when (val hello = client.connect(guid, name, answerTimeoutMs = answerTimeoutMs)) {
+                is PtpIpClient.Connected.Refused -> {
+                    client.close()
+                    Result.Failed("The camera refused the connection (reason ${hello.reason}).")
+                }
+                is PtpIpClient.Connected.Yes -> {
+                    val camera = EosCamera(client, log)
+                    camera.open()
+                    Result.Connected(camera)
+                }
+            }
+        } catch (e: Exception) {
+            client.close()
+            Result.Failed("Could not talk to the camera at $host: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+        }
+    }
+}

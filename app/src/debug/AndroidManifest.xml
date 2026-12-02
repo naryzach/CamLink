@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- DEBUG BUILD ONLY: lets `adb shell am broadcast` poke the camera while the protocol is being worked out. Not in release builds. -->
+        <receiver
+            android:name=".DebugReceiver"
+            android:exported="true" />
+    </application>
+</manifest>

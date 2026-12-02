@@ -1,0 +1,122 @@
+package com.naryzach.camlink.eos
+
+import com.naryzach.camlink.ptp.PtpIp
+import com.naryzach.camlink.ptp.PtpIpClient
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.Closeable
+
+/**
+ * A Canon EOS camera that has accepted our PTP/IP hello. All calls block (they talk to the camera), so call them from one background
+ * coroutine at a time. The command sequence at startup is the one EOS Utility uses.
+ */
+class EosCamera(private val client: PtpIpClient, private val log: (String) -> Unit = {}) : Closeable {
+    private val _props = MutableStateFlow<Map<Int, Int>>(emptyMap())
+
+    /** The camera's settings by property code (see [Eos]), kept current by [pollEvents]. */
+    val props: StateFlow<Map<Int, Int>> = _props.asStateFlow()
+
+    private val _available = MutableStateFlow<Map<Int, List<Int>>>(emptyMap())
+
+    /** For each setting, the codes the camera accepts right now (it changes with the mode dial and the lens). */
+    val available: StateFlow<Map<Int, List<Int>>> = _available.asStateFlow()
+
+    var model: String = ""
+        private set
+    var liveViewOn: Boolean = false
+        private set
+
+    /** Opens the session and remote mode. Throws if the camera refuses a step. */
+    fun open() {
+        val info = client.operation(PtpIp.OP_GET_DEVICE_INFO)
+        PtpIp.parseDeviceInfo(info.data)?.let { model = it.model }
+        require(client.operation(PtpIp.OP_OPEN_SESSION, SESSION_ID).ok) { "the camera refused to open a session" }
+        require(client.operation(Eos.OP_SET_REMOTE_MODE, 5).ok) { "the camera refused remote mode" }
+        require(client.operation(Eos.OP_SET_EVENT_MODE, 1).ok) { "the camera refused event mode" }
+        pollEvents()
+        log("camera session open: $model, ${_props.value.size} settings")
+    }
+
+    /** Asks what changed since last time and updates [props] and [available]. */
+    fun pollEvents() {
+        val reply = client.operation(Eos.OP_GET_EVENT)
+        if (!reply.ok) return
+        for (event in EosEvents.parse(reply.data)) {
+            when (event) {
+                is EosEvent.PropChanged -> _props.value = _props.value + (event.prop to event.value)
+                is EosEvent.AvailList -> _available.value = _available.value + (event.prop to event.values)
+                is EosEvent.Other -> Unit
+            }
+        }
+    }
+
+    fun setProp(prop: Int, value: Int): Boolean {
+        val ok = client.operationOut(Eos.OP_SET_PROP, Eos.setPropPayload(prop, value)).ok
+        log("set 0x%04x = 0x%x: %s".format(prop, value, if (ok) "ok" else "refused"))
+        return ok
+    }
+
+    /** Sets the camera's clock. The camera shows local time using the time zone it already has, so only UTC seconds are sent. */
+    fun setClock(epochSeconds: Long): Boolean = setProp(Eos.PROP_CLOCK, epochSeconds.toInt())
+
+    /**
+     * Takes a photo the way EOS Utility does: press (2), hold while the camera exposes, release (1). The photo stays on the camera's card
+     * unless the capture destination was switched to the PC.
+     */
+    fun shoot(holdMs: Long = 800): Boolean {
+        enterRemoteShooting()
+        // libgphoto2's way (press 3, release 3) is the one the R6 Mark II accepted in live view; EOS Utility's (2, 1) answered "device busy" there
+        for ((press, release) in listOf(3 to 3, 2 to 1)) {
+            val on = client.operation(Eos.OP_REMOTE_RELEASE_ON, press, 0)
+            log("shutter press($press) -> 0x%04x".format(on.code))
+            if (!on.ok) continue
+            Thread.sleep(holdMs)
+            val off = client.operation(Eos.OP_REMOTE_RELEASE_OFF, release)
+            log("shutter release($release) -> 0x%04x".format(off.code))
+            return off.ok
+        }
+        return false
+    }
+
+    private var remoteShooting = false
+
+    /** What EOS Utility does when its remote shooting window opens: remote mode 1, then two commands whose meaning is not known (0x9189 with 1 and 2). */
+    private fun enterRemoteShooting() {
+        if (remoteShooting) return
+        log("remote shooting mode -> 0x%04x".format(client.operation(Eos.OP_SET_REMOTE_MODE, 1).code))
+        for (p in 1..2) log("0x9189($p) -> 0x%04x".format(client.operation(0x9189, p).code))
+        remoteShooting = true
+    }
+
+    fun startLiveView(): Boolean {
+        liveViewOn = setProp(Eos.PROP_EVF_OUTPUT, Eos.EVF_PC_AND_CAMERA)
+        return liveViewOn
+    }
+
+    fun stopLiveView() {
+        if (liveViewOn) setProp(Eos.PROP_EVF_OUTPUT, Eos.EVF_OFF)
+        liveViewOn = false
+    }
+
+    /** One live view picture as JPEG bytes, or null when the camera has none ready yet. */
+    fun liveViewFrame(): ByteArray? {
+        val reply = client.operation(Eos.OP_GET_VIEWFINDER, 0x200000, 0, 0)
+        return if (reply.ok) LiveView.jpegOf(reply.data) else null
+    }
+
+    /** 1, 5 or 10 (times magnification). */
+    fun zoom(level: Int): Boolean = client.operation(Eos.OP_ZOOM, level).ok
+
+    override fun close() {
+        runCatching { stopLiveView() }
+        runCatching { client.operation(Eos.OP_SET_EVENT_MODE, 0) }
+        runCatching { client.operation(Eos.OP_SET_REMOTE_MODE, 0) }
+        runCatching { client.operation(PtpIp.OP_CLOSE_SESSION) }
+        client.close()
+    }
+
+    private companion object {
+        const val SESSION_ID = 0x41
+    }
+}

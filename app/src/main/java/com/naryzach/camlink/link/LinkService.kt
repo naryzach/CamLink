@@ -1,0 +1,471 @@
+package com.naryzach.camlink.link
+
+import android.Manifest
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.location.Location
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.VibratorManager
+import android.widget.Toast
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.naryzach.camlink.ble.AndroidGatt
+import com.naryzach.camlink.ble.BondHelper
+import com.naryzach.camlink.ble.bluetoothEnabled
+import com.naryzach.camlink.canon.CanonSession
+import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.data.SavedCamera
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.sample
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlin.math.min
+
+/**
+ * The always-on part: keeps a Bluetooth link to the paired camera and, while the camera wants location, sends the phone's position.
+ * GPS is on only while the camera is connected and has asked for it, so a camera that is switched off costs almost nothing.
+ */
+class LinkService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var work: Job? = null
+    private lateinit var notifier: LinkNotification
+    private lateinit var feed: LocationFeed
+
+    /** The phone's connection to the camera's own Wi-Fi network while the live view or a transfer needs it. */
+    private var cameraNetwork: CameraNetwork? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * Camera Connect's whole Wi-Fi hand-off, with nothing typed: ask the camera (over Bluetooth) for its network name and password, tell it to start
+     * the network, wait the time it asked for, join with the exact hardware address, and send this app's traffic over that network.
+     * Research version: it logs each step and then tries the camera's PTP/IP port. Needs Android's "allow this app to connect" tap the first time
+     * (only while CamLink is on the screen) and CamLink left out of any VPN (a VPN that does not let apps bypass it blocks this).
+     */
+    private suspend fun joinCameraNetwork(session: CanonSession) {
+        // the camera answers the settings request once per connection, so use what it told us when the connection was set up
+        val ap = session.wifi.lastAccessPoint?.takeIf { it.hasCredentials } ?: session.wifi.requestAccessPoint()
+        if (ap == null || !ap.hasCredentials) {
+            LinkBus.log("join: the camera gave no network name/password (it must have been paired through Camera Connect)")
+            return
+        }
+        val wpa3 = 9 in ap.securityTypes
+        val started = session.wifi.start(wpa3 = wpa3)
+        LinkBus.log("join: start -> $started")
+        if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) return
+        delay(ap.waitMs.toLong())
+        cameraNetwork?.close()
+        val joined = CameraWifi.join(
+            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("join: $it") }, bssid = ap.bssid, wpa3First = wpa3,
+            fallbackToWpa2 = false,
+        )
+        if (joined == null) {
+            LinkBus.log("join: the phone could not join '${ap.ssid}'")
+            session.wifi.stop()
+            return
+        }
+        cameraNetwork = joined
+        val bound = joined.bindProcess()
+        LinkBus.log("join: joined, camera at ${joined.host}, whole-app binding: $bound")
+        val open = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                joined.network.socketFactory.createSocket().use { socket ->
+                    socket.connect(java.net.InetSocketAddress(joined.host, 15740), 4_000)
+                    true
+                }
+            }.getOrElse {
+                LinkBus.log("join: connecting to ${joined.host}:15740 failed: ${it.javaClass.simpleName} ${it.message ?: ""}")
+                false
+            }
+        }
+        LinkBus.log("join: camera's PTP/IP port open: $open")
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        notifier = LinkNotification(this)
+        feed = LocationFeed(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // "Turn off" in the notification: the service is already in the foreground, so just stop
+        if (intent?.action == ACTION_STOP) {
+            CameraPrefs.update { it.copy(keepOn = false) }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // Android kills the app if a service started with startForegroundService does not call startForeground quickly: do it first
+        if (!goForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent?.action) {
+            ACTION_PAUSE -> CameraPrefs.update { it.copy(paused = true) }
+            ACTION_RESUME -> CameraPrefs.update { it.copy(paused = false) }
+            ACTION_SHOOT -> shootFromOutside()
+        }
+        val settings = CameraPrefs.current
+        if (!settings.keepOn || settings.camera == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (work?.isActive != true) {
+            work = scope.launch {
+                // Paused = no Bluetooth link and no GPS at all, so the camera can sleep and the phone rests. Cancelling [linkLoop] closes both.
+                CameraPrefs.settings.map { it.paused }.distinctUntilChanged().collectLatest { paused ->
+                    if (paused) {
+                        LinkBus.setPhase(Phase.Paused)
+                        notifier.update(LinkBus.status.value)
+                    } else {
+                        linkLoop()
+                    }
+                }
+            }
+            scope.launch { keepNotificationCurrent() }
+        }
+        return START_STICKY
+    }
+
+    /** The widget's button and anything else that wants a photo without opening the app. */
+    private fun shootFromOutside() {
+        if (CameraPrefs.current.paused || !LinkBus.status.value.connected) {
+            LinkBus.log("shutter: no link to the camera")
+            buzz()
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(applicationContext, if (CameraPrefs.current.paused) "CamLink is paused" else "Camera not connected", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            LinkBus.send(CameraCommand.TakePhoto)
+        }
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        // "Pair again" is a message the user still has to see after the service has gone
+        if (LinkBus.status.value.phase != Phase.NeedsRepair) LinkBus.setPhase(Phase.Off)
+        super.onDestroy()
+    }
+
+    private fun goForeground(): Boolean {
+        val notification = notifier.build(LinkBus.status.value)
+        var types = 0
+        if (has(Manifest.permission.BLUETOOTH_CONNECT)) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val locationAllowed = has(Manifest.permission.ACCESS_FINE_LOCATION) || has(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (locationAllowed) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        if (types == 0) {
+            LinkBus.setPhase(Phase.NeedsPermission, "Allow Nearby devices and Location in Setup.")
+            return false
+        }
+        return try {
+            ServiceCompat.startForeground(this, LinkNotification.ID, notification, types)
+            true
+        } catch (e: Exception) {
+            // most likely: started from the background without "Allow all the time" location, so the location type is refused
+            LinkBus.log("foreground start with location refused (${e.javaClass.simpleName}); retrying without it")
+            val withoutLocation = types and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION.inv()
+            try {
+                if (withoutLocation == 0) throw e
+                ServiceCompat.startForeground(this, LinkNotification.ID, notification, withoutLocation)
+                true
+            } catch (again: Exception) {
+                LinkBus.log("could not go foreground: ${again.javaClass.simpleName}")
+                false
+            }
+        }
+    }
+
+    @OptIn(FlowPreview::class)
+    private suspend fun keepNotificationCurrent() {
+        LinkBus.status.sample(4_000).collect { notifier.update(it) }
+    }
+
+    private sealed interface Outcome {
+        data object Dropped : Outcome
+        data object CouldNotConnect : Outcome
+
+        /** Android's own Bluetooth pairing with the camera failed. The first attempt often does (the camera drops the link), so retry before giving up. */
+        data object BondFailed : Outcome
+        data class NeedsRepair(val why: String) : Outcome
+    }
+
+    private suspend fun linkLoop() {
+        var failures = 0
+        var bondFailures = 0
+        while (currentCoroutineContext().isActive) {
+            val camera = CameraPrefs.current.camera
+            if (camera == null) {
+                LinkBus.setPhase(Phase.NoCamera)
+                stopSelf()
+                return
+            }
+            val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                LinkBus.setPhase(Phase.BluetoothOff)
+                bluetoothEnabled().first { it }
+                continue
+            }
+            if (!has(Manifest.permission.BLUETOOTH_CONNECT)) {
+                LinkBus.setPhase(Phase.NeedsPermission, "Allow Nearby devices in Setup.")
+                delay(3_000)
+                continue
+            }
+            when (val outcome = serve(camera, adapter)) {
+                Outcome.Dropped -> {
+                    failures = 0
+                    bondFailures = 0
+                    delay(1_500)
+                }
+                Outcome.BondFailed -> {
+                    bondFailures++
+                    LinkBus.log("Bluetooth pairing failed ($bondFailures of $MAX_BOND_FAILURES)")
+                    if (bondFailures >= MAX_BOND_FAILURES) {
+                        LinkBus.setPhase(Phase.NeedsRepair, "Bluetooth pairing with the camera did not finish. Put the camera back in pairing mode and pair again.")
+                        CameraPrefs.update { it.copy(keepOn = false) }
+                        stopSelf()
+                        return
+                    }
+                    delay(2_000)
+                }
+                Outcome.CouldNotConnect -> {
+                    failures++
+                    delay(min(30_000L, 2_000L * failures))
+                }
+                is Outcome.NeedsRepair -> {
+                    LinkBus.log("needs pairing again: ${outcome.why}")
+                    LinkBus.setPhase(Phase.NeedsRepair, outcome.why)
+                    CameraPrefs.update { it.copy(keepOn = false) }
+                    stopSelf()
+                    return
+                }
+            }
+        }
+    }
+
+    /** One connection to the camera, from the first connect attempt until the link drops. */
+    private suspend fun serve(camera: SavedCamera, adapter: BluetoothAdapter): Outcome {
+        val device = adapter.getRemoteDevice(camera.address)
+        val gatt = AndroidGatt(applicationContext, device) { LinkBus.log(it) }
+        try {
+            LinkBus.setPhase(Phase.Searching)
+            var up = gatt.connect(autoConnect = false, timeoutMs = DIRECT_CONNECT_MS)
+            while (!up) {
+                // asleep, switched off or out of range: let the phone listen in the background (cheap), but the moment Android reports
+                // the camera nearby (it was woken) stop waiting and connect directly, which is much faster
+                LinkBus.setPhase(Phase.Waiting)
+                up = gatt.connect(autoConnect = true, timeoutMs = WAIT_SLICE_MS, interruptOn = LinkBus.nearby)
+                if (!up) up = gatt.connect(autoConnect = false, timeoutMs = DIRECT_CONNECT_MS)
+            }
+
+            LinkBus.setPhase(Phase.Connecting)
+            if (!BondHelper.ensureBonded(applicationContext, device, BOND_TIMEOUT_MS)) return Outcome.BondFailed
+            if (!gatt.discoverServices()) return Outcome.CouldNotConnect
+
+            val session = CanonSession(
+                gatt, camera.identity(), alreadyPaired = camera.paired, log = { LinkBus.log(it) },
+                initPath = CameraPrefs.current.initPath,
+            )
+            var failure: CanonSession.Failure? = null
+            coroutineScope {
+                launch {
+                    failure = session.run()
+                    gatt.close() // ends the wait below
+                }
+                launch { session.stage.collect { onStage(it, session, camera, gatt) } }
+                launch {
+                    LinkBus.commands.collect { command ->
+                        when (command) {
+                            CameraCommand.TakePhoto -> {
+                                val ok = session.takePhoto()
+                                LinkBus.log(if (ok) "shutter: photo requested" else "shutter: the camera did not take it")
+                            }
+                            CameraCommand.DebugExplore -> gatt.explore()
+                            is CameraCommand.DebugWifi -> launch {
+                                when (command.action) {
+                                    "ap" -> {
+                                        val ap = session.wifi.requestAccessPoint()
+                                        LinkBus.log("debug wifi ap: " + (ap?.let { "ip ${it.ip}, ssid '${it.ssid}', password ${it.password.length} chars" } ?: "no answer"))
+                                    }
+                                    "start", "startwpa3" -> {
+                                        val result = session.wifi.start(wpa3 = command.action == "startwpa3")
+                                        LinkBus.log("debug wifi start: $result")
+                                        if (result == com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
+                                            // watch the network name and password for a few seconds while the camera's network is up, then switch it off
+                                            var last = ""
+                                            repeat(24) {
+                                                val (ssid, password, security) = session.wifi.readNetwork()
+                                                val now = "name '$ssid', password ${password.length} characters, security $security"
+                                                if (now != last) LinkBus.log("debug wifi network: $now")
+                                                last = now
+                                                delay(500)
+                                            }
+                                            LinkBus.log("debug wifi stop: ${session.wifi.stop()}")
+                                        }
+                                    }
+                                    "stop" -> LinkBus.log("debug wifi stop: ${session.wifi.stop()}")
+                                    "join" -> joinCameraNetwork(session)
+                                    "leave" -> {
+                                        cameraNetwork?.close()
+                                        cameraNetwork = null
+                                        LinkBus.log("debug wifi leave: network released, stop=${session.wifi.stop()}")
+                                    }
+                                }
+                            }
+                            is CameraCommand.DebugWrite -> {
+                                val id = command.characteristic.toString()
+                                val service = java.util.UUID.fromString(id.substring(0, 4) + "0000" + id.substring(8))
+                                gatt.enableIndications(service, command.characteristic) // no-op for characteristics that cannot notify
+                                val hex = command.value.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+                                LinkBus.log("debug write $hex to ${id.substring(0, 8)}: ${gatt.write(service, command.characteristic, command.value)}")
+                            }
+                        }
+                    }
+                }
+                launch {
+                    combine(session.locationOn, CameraPrefs.settings.map { it.intervalSec to it.precise }.distinctUntilChanged()) { on, config -> on to config }
+                        .collectLatest { (on, config) -> if (on) pumpLocation(session, config.first, config.second) }
+                }
+                gatt.awaitDisconnected()
+                coroutineContext.job.cancelChildren()
+            }
+            return when (failure) {
+                null, is CanonSession.Failure.WriteFailed -> Outcome.Dropped
+                CanonSession.Failure.NotACanonCamera -> Outcome.NeedsRepair("That device is not a Canon camera in smartphone mode.")
+                CanonSession.Failure.Rejected -> Outcome.NeedsRepair("The camera refused the pairing.")
+                CanonSession.Failure.NoConfirmation -> Outcome.NeedsRepair("The camera was not confirmed in time. Try again.")
+            }
+        } finally {
+            gatt.close()
+        }
+    }
+
+    private fun onStage(stage: CanonSession.Stage, session: CanonSession, camera: SavedCamera, gatt: AndroidGatt) {
+        when (stage) {
+            CanonSession.Stage.Starting -> Unit
+            CanonSession.Stage.Identifying -> LinkBus.setPhase(Phase.Connecting)
+            CanonSession.Stage.ConfirmOnCamera -> LinkBus.setPhase(Phase.ConfirmOnCamera)
+            CanonSession.Stage.Paired -> {
+                if (!camera.paired) CameraPrefs.update { s -> s.copy(camera = s.camera?.copy(paired = true)) }
+                gatt.saveBattery()
+                if (!explored) {
+                    explored = true // once per app start is plenty
+                    scope.launch { gatt.explore() } // research: log everything the camera offers (see AndroidGatt.explore)
+                }
+                if (!session.locationOn.value) LinkBus.setPhase(Phase.Connected)
+            }
+            CanonSession.Stage.LocationOn -> Unit // the location pump takes over
+        }
+    }
+
+    private suspend fun pumpLocation(session: CanonSession, intervalSec: Int, precise: Boolean) {
+        if (!has(Manifest.permission.ACCESS_FINE_LOCATION) && !has(Manifest.permission.ACCESS_COARSE_LOCATION)) {
+            LinkBus.setPhase(Phase.NeedsPermission, "Allow Location (all the time) in Setup.")
+            return
+        }
+        LinkBus.setPhase(Phase.WaitingForFix)
+        LinkBus.log("GPS on: every ${intervalSec}s, ${if (precise) "precise" else "balanced"}")
+        // tell the user, without them looking at the phone, that GPS is back after the camera was asleep or off
+        val cameFromAGap = lastGpsOffAt == 0L || SystemClock.elapsedRealtime() - lastGpsOffAt > BUZZ_AFTER_GAP_MS
+        if (cameFromAGap && CameraPrefs.current.buzz) buzz()
+        try {
+            feed.updates(intervalSec * 1000L, precise).conflate().collect { location ->
+                val ageMs = (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+                val fix = GeoPolicy.fixFrom(location.latitude, location.longitude, altitudeOf(location), location.time, ageMs)
+                if (fix == null) {
+                    LinkBus.log("skipped a fix that is stale or invalid")
+                } else if (session.sendLocation(fix)) {
+                    val sentBefore = LinkBus.status.value.sentCount
+                    if (sentBefore == 0 || (sentBefore + 1) % 30 == 0) LinkBus.log("wrote position #${sentBefore + 1} to the camera")
+                    LinkBus.sent(
+                        SentFix(fix.latitude, fix.longitude, fix.altitudeM, if (location.hasAccuracy()) location.accuracy else null, SystemClock.elapsedRealtime()),
+                    )
+                } else {
+                    LinkBus.log("could not write the position to the camera")
+                }
+            }
+        } finally {
+            lastGpsOffAt = SystemClock.elapsedRealtime()
+            LinkBus.log("GPS off")
+        }
+    }
+
+    private var lastGpsOffAt = 0L
+
+    private fun buzz() {
+        val vibrator = getSystemService(VibratorManager::class.java)?.defaultVibrator ?: return
+        vibrator.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 70, 90, 70), -1))
+    }
+
+    private fun altitudeOf(location: Location): Double? = when {
+        // the camera wants height above sea level; GPS alone reports height above an ellipsoid, up to ~50 m different
+        Build.VERSION.SDK_INT >= 34 && location.hasMslAltitude() -> location.mslAltitudeMeters
+        location.hasAltitude() -> location.altitude
+        else -> null
+    }
+
+    private fun has(permission: String) = ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    companion object {
+        const val ACTION_STOP = "com.naryzach.camlink.STOP"
+        const val ACTION_PAUSE = "com.naryzach.camlink.PAUSE"
+        const val ACTION_RESUME = "com.naryzach.camlink.RESUME"
+        const val ACTION_SHOOT = "com.naryzach.camlink.SHOOT"
+        private const val DIRECT_CONNECT_MS = 6_000L
+        private const val WAIT_SLICE_MS = 45_000L
+
+        /** GPS that comes back after less than this is a blip (the camera hangs up and returns within seconds): no buzz. */
+        private const val BUZZ_AFTER_GAP_MS = 20_000L
+
+        @Volatile
+        private var explored = false
+        private const val BOND_TIMEOUT_MS = 60_000L
+        private const val MAX_BOND_FAILURES = 3
+
+        /** Starts (or refreshes) the service. Safe to call from anywhere; failures are logged, not thrown. */
+        fun start(context: Context) {
+            try {
+                ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java))
+            } catch (e: Exception) {
+                LinkBus.log("could not start the service: ${e.javaClass.simpleName}")
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, LinkService::class.java))
+        }
+
+        /** Sends one of the ACTION_ commands (pause, resume, shoot) to the service, starting it if it is not running. */
+        fun send(context: Context, action: String) {
+            try {
+                ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java).setAction(action))
+            } catch (e: Exception) {
+                LinkBus.log("could not reach the service: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+}
