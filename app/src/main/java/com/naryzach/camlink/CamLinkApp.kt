@@ -9,6 +9,7 @@ class CamLinkApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CameraPrefs.init(this)
+        com.naryzach.camlink.data.PhotoStore.init(this)
         val file = File(filesDir, "camlink.log")
         LinkBus.fileSink = { line ->
             runCatching {

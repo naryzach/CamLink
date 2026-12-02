@@ -131,7 +131,7 @@ class LinkService : Service() {
         LinkBus.log("wifi handoff: released network, stop=$stopped")
     }
 
-    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false, probeLive: Boolean = false) {
+    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false, probeLive: Boolean = false, probePhotos: Boolean = false) {
         val result = acquireCameraWifi(session, forceWpa2 = forceWpa2)
         if (result !is WifiHandoffResult.Joined) {
             LinkBus.log("join: ${(result as WifiHandoffResult.Failed).reason}")
@@ -164,6 +164,54 @@ class LinkService : Service() {
                         cam.stopLiveView()
                         // Inspect storage & object listing opcodes safely (read-only PTP queries)
                         cam.probeStorage { LinkBus.log("liveprobe: $it") }
+                    }
+                    if (probePhotos) {
+                        val cards = cam.listStorages()
+                        LinkBus.log("photoprobe: cards=" + cards.joinToString { "${it.label}(0x%x)".format(it.id) })
+                        val firstCard = cards.firstOrNull()
+                        if (firstCard != null) {
+                            val t0 = System.currentTimeMillis()
+                            val media = cam.listMedia(firstCard.id)
+                            val ms = System.currentTimeMillis() - t0
+                            LinkBus.log("photoprobe: ${firstCard.label} has ${media.size} media items (listed in ${ms}ms); top3=" +
+                                media.take(3).joinToString { "${it.filename}(${it.kind.badge},${it.sizeBytes}B)" })
+                            val sample = media.firstOrNull { it.kind == com.naryzach.camlink.eos.MediaKind.Raw } ?: media.firstOrNull()
+                            if (sample != null) {
+                                val thumb = cam.getThumbnail(sample.handle)
+                                LinkBus.log("photoprobe: thumb ${sample.filename} = ${thumb?.size ?: 0}B")
+                                val tmpDir = java.io.File(applicationContext.cacheDir, "probe_dl").apply { mkdirs() }
+                                val tmpFile = java.io.File(tmpDir, sample.filename)
+                                val dlT0 = System.currentTimeMillis()
+                                val ok = java.io.FileOutputStream(tmpFile).use { fos ->
+                                    cam.downloadObject(sample.handle, sample.sizeBytes, fos)
+                                }
+                                val dlMs = System.currentTimeMillis() - dlT0
+                                val mbps = if (dlMs > 0) (tmpFile.length() * 8.0 / (dlMs * 1000.0)) else 0.0
+                                LinkBus.log("photoprobe: download ${sample.filename} ok=$ok bytes=${tmpFile.length()}/${sample.sizeBytes} in ${dlMs}ms (%.1f Mbps)".format(mbps))
+                                if (ok && sample.kind == com.naryzach.camlink.eos.MediaKind.Raw) {
+                                    val jpgFile = java.io.File(tmpDir, sample.filename.substringBeforeLast('.') + ".JPG")
+                                    val exT0 = System.currentTimeMillis()
+                                    val exOk = java.io.FileOutputStream(jpgFile).use { com.naryzach.camlink.media.Cr3Extractor.extractJpeg(tmpFile, it) }
+                                    val exMs = System.currentTimeMillis() - exT0
+                                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                    if (exOk) android.graphics.BitmapFactory.decodeFile(jpgFile.absolutePath, opts)
+                                    LinkBus.log("photoprobe: CR3->JPEG ok=$exOk size=${jpgFile.length()}B dims=${opts.outWidth}x${opts.outHeight} in ${exMs}ms")
+                                    val saved = if (exOk) {
+                                        com.naryzach.camlink.data.PhotoStore.saveToGallery(
+                                            applicationContext, jpgFile, sample.filename, jpgFile.name, "image/jpeg", "JPG", sample.epochSeconds, thumb,
+                                        )
+                                    } else null
+                                    LinkBus.log("photoprobe: saved to gallery uri=${saved?.contentUri}")
+                                    jpgFile.delete()
+                                } else if (ok) {
+                                    val saved = com.naryzach.camlink.data.PhotoStore.saveToGallery(
+                                        applicationContext, tmpFile, sample.filename, sample.filename, "image/jpeg", sample.kind.badge, sample.epochSeconds, thumb,
+                                    )
+                                    LinkBus.log("photoprobe: saved to gallery uri=${saved?.contentUri}")
+                                }
+                                tmpFile.delete()
+                            }
+                        }
                     }
                     cam.close()
                 }
@@ -408,6 +456,7 @@ class LinkService : Service() {
                                     "join" -> joinCameraNetwork(session, forceWpa2 = false)
                                     "joinwpa2" -> joinCameraNetwork(session, forceWpa2 = true)
                                     "liveprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeLive = true)
+                                    "photoprobe" -> joinCameraNetwork(session, forceWpa2 = false, probePhotos = true)
                                     "leave" -> {
                                         cameraNetwork?.close()
                                         cameraNetwork = null

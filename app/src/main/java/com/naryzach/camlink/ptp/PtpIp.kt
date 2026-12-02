@@ -200,6 +200,45 @@ class PtpIpClient(
     /** Like [operation], but sends [dataOut] to the camera as well (setting a camera property, for instance). */
     fun operationOut(opcode: Int, dataOut: ByteArray, vararg params: Int): PtpIp.Reply = run(opcode, dataOut, params)
 
+    /**
+     * Runs one operation and streams its incoming data packets straight into [sink], avoiding large in-memory buffers
+     * during multi-megabyte photo/RAW transfers. Returns the PTP response code and parameters (with empty data array).
+     */
+    @Synchronized
+    fun operationToStream(
+        opcode: Int,
+        sink: java.io.OutputStream,
+        onBytes: (Long) -> Unit = {},
+        vararg params: Int,
+    ): PtpIp.Reply {
+        val cmd = command ?: throw IOException("not connected")
+        val id = transaction++
+        cmd.getOutputStream().write(PtpIp.operationRequestWithPhase(opcode, id, 1, params))
+        var received = 0L
+        while (true) {
+            val packet = PtpIp.readPacket(cmd.getInputStream())
+            when (packet.type) {
+                PtpIp.START_DATA -> Unit
+                PtpIp.DATA, PtpIp.END_DATA -> {
+                    val len = packet.payload.size - 4
+                    if (len > 0) {
+                        sink.write(packet.payload, 4, len)
+                        received += len
+                        onBytes(received)
+                    }
+                }
+                PtpIp.OPERATION_RESPONSE -> {
+                    val b = ByteBuffer.wrap(packet.payload).order(ByteOrder.LITTLE_ENDIAN)
+                    val code = b.getShort().toInt() and 0xFFFF
+                    b.getInt() // transaction id
+                    val rest = List(b.remaining() / 4) { b.getInt() }
+                    return PtpIp.Reply(code, rest, ByteArray(0))
+                }
+                else -> log("ignored packet type ${packet.type} during streamed operation 0x%04x".format(opcode))
+            }
+        }
+    }
+
     @Synchronized
     private fun run(opcode: Int, dataOut: ByteArray?, params: IntArray): PtpIp.Reply {
         val cmd = command ?: throw IOException("not connected")

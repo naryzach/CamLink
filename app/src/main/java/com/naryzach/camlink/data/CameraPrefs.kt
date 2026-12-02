@@ -44,6 +44,8 @@ data class Settings(
     val cameraIp: String = "",
     /** Reconnect the way Camera Connect does (see [com.naryzach.camlink.canon.CanonSession]); verified on EOS R6 Mark II. */
     val initPath: Boolean = true,
+    /** How RAW (.CR3) photos are saved when downloaded: "jpeg" (convert to full-res JPEG), "raw" (keep CR3), or "both". */
+    val downloadMode: String = "jpeg",
 ) {
     companion object {
         val INTERVALS = listOf(5, 10, 30, 60)
@@ -99,6 +101,7 @@ object CameraPrefs {
             eosGuid = prefs.getString("eos_guid", "") ?: "",
             cameraIp = prefs.getString("camera_ip", "") ?: "",
             initPath = prefs.getBoolean("init_path", true),
+            downloadMode = prefs.getString("download_mode", "jpeg") ?: "jpeg",
         )
     }
 
@@ -115,6 +118,7 @@ object CameraPrefs {
             putString("eos_guid", s.eosGuid)
             putString("camera_ip", s.cameraIp)
             putBoolean("init_path", s.initPath)
+            putString("download_mode", s.downloadMode)
             val camera = s.camera
             if (camera == null) {
                 remove("camera_address"); remove("camera_name"); remove("camera_association"); remove("camera_id"); remove("camera_paired")

@@ -90,18 +90,23 @@ fun CamLinkRoot() {
             )
         },
     ) { inner ->
-        Column(
+        Box(
             Modifier
                 .fillMaxSize()
                 .padding(inner)
-                .statusBarsPadding()
-                .verticalScroll(rememberScrollState()),
+                .statusBarsPadding(),
         ) {
             when (tab) {
-                Tab.Home -> HomeTab(p, onOpenSettings = { tab = Tab.Settings }, onOpenLive = { liveOpen = true })
+                Tab.Home -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    HomeTab(p, onOpenSettings = { tab = Tab.Settings }, onOpenLive = { liveOpen = true })
+                }
                 Tab.Photos -> PhotosTab()
-                Tab.Sync -> SyncTab()
-                Tab.Settings -> SettingsTab(p)
+                Tab.Sync -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    SyncTab()
+                }
+                Tab.Settings -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    SettingsTab(p)
+                }
             }
         }
     }

@@ -114,6 +114,79 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     /** 1, 5 or 10 (times magnification). */
     fun zoom(level: Int): Boolean = client.operation(Eos.OP_ZOOM, level).ok
 
+    /** Lists the memory cards currently inserted in the camera (for example SD1 and SD2). */
+    fun listStorages(): List<CameraStorage> {
+        val idsReply = client.operation(EosFiles.OP_GET_STORAGE_IDS)
+        if (!idsReply.ok) return emptyList()
+        return EosFiles.parseStorageIds(idsReply.data).mapNotNull { id ->
+            val info = client.operation(EosFiles.OP_EOS_GET_STORAGE_INFO, id)
+            if (info.ok) EosFiles.parseStorageInfo(id, info.data) else null
+        }
+    }
+
+    /** Lists all photos and videos on [storageId] in a single bulk PTP call, newest first. */
+    fun listMedia(storageId: Int): List<CameraMediaItem> {
+        val reply = client.operation(EosFiles.OP_EOS_GET_OBJECT_INFO_EX_64_LFN, storageId, 0, 0x200000)
+        if (!reply.ok) return emptyList()
+        return EosFiles.parseObjectListEx64(reply.data)
+            .filter { it.isMedia }
+            .sortedWith(compareByDescending<CameraMediaItem> { it.epochSeconds }.thenByDescending { it.handle })
+    }
+
+    /** Fetches the camera's JPEG thumbnail for [handle]. Null when unavailable. */
+    fun getThumbnail(handle: Int): ByteArray? {
+        val ex = client.operation(EosFiles.OP_EOS_GET_THUMB_EX, handle, 0x32000)
+        val bytes = if (ex.ok && ex.data.isNotEmpty()) ex.data else {
+            val std = client.operation(EosFiles.OP_GET_THUMB, handle)
+            if (std.ok && std.data.isNotEmpty()) std.data else return null
+        }
+        return LiveView.jpegOf(bytes) ?: bytes
+    }
+
+    /**
+     * Streams a full photo/RAW/video from the camera into [output] in 2 MB chunks via EOS_GetPartialObjectEx64 (0x9174).
+     * Reports progress as `(bytesWritten, totalBytes)` and returns true if the full [sizeBytes] transferred cleanly.
+     */
+    fun downloadObject(
+        handle: Int,
+        sizeBytes: Long,
+        output: java.io.OutputStream,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): Boolean {
+        val chunkSize = 0x200000 // 2 MB, matching EOS Utility
+        var offset = 0L
+        while (offset < sizeBytes) {
+            val want = minOf(chunkSize.toLong(), sizeBytes - offset).toInt()
+            val offLow = (offset and 0xFFFF_FFFFL).toInt()
+            val offHigh = (offset ushr 32).toInt()
+            var chunkReceived = 0L
+            // EOS Utility capture on R6 II: 0x9174(handle, offsetLow, maxBytes, offsetHigh, 0)
+            val reply = client.operationToStream(
+                EosFiles.OP_EOS_GET_PARTIAL_OBJECT_EX_64,
+                output,
+                onBytes = { got ->
+                    chunkReceived = got
+                    onProgress(offset + got, sizeBytes)
+                },
+                handle,
+                offLow,
+                want,
+                offHigh,
+                0,
+            )
+            if (!reply.ok) {
+                log("download 0x%x @ %d failed: 0x%04x".format(handle, offset, reply.code))
+                return false
+            }
+            if (chunkReceived <= 0L) break
+            offset += chunkReceived
+        }
+        return offset >= sizeBytes
+    }
+
+    /** Deletes an object from the camera card (used only when the user explicitly requests it). */
+    fun deleteObject(handle: Int): Boolean = client.operation(EosFiles.OP_EOS_DELETE_OBJECT, handle).ok
+
     /** Read-only probe of storage IDs and object listing ops seen in EOS Utility captures (for building the Photos tab). */
     fun probeStorage(out: (String) -> Unit) {
         val idsReply = client.operation(0x1004) // GetStorageIDs
