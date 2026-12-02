@@ -1,0 +1,177 @@
+# Canon EOS BLE, Wi-Fi Handoff, PTP/IP & CR3 Protocol Notes
+
+This document records the exact protocol mechanics reverse-engineered and verified live against a **Canon EOS R6 Mark II (firmware 1.7.0)** and **OnePlus (Android 16)** during CamLink development.
+
+> **Safety Warning:** Never send guessed or unverified bytes to Canon BLE characteristics—especially `0001000a` (`CHR_IDENTITY`). During early exploration, unverified writes to `0001000a` correlated with a camera `Err 70` lockup. Only send sequences verified against Canon Camera Connect / EOS Utility captures.
+
+---
+
+## 1. BLE Services & Characteristics
+
+All Canon custom UUIDs follow `%08x-0000-1000-0000-d8492fffa821`.
+
+| Service | Characteristic | Props | Purpose |
+|---|---|---|---|
+| `00010000` (Pairing) | `00010005` | R | Pairing state (`0x01` when paired) |
+| | `00010006` | W, I | Write `0x01` + ASCII phone name; indicates pairing result (`0x02` = accepted, `0x03` = rejected) |
+| | `0001000a` | W | Identity & completion writes (`0x03` + 16-byte UUID, `0x04` + name, `0x05 0x02` = smartphone type, `0x01` = pairing/init success) |
+| | `0001000b` | R | Camera pairing info |
+| | `0001000c` | R, I | Pairing/camera status indications |
+| `00020000` (Wi-Fi Handoff) | `00020001` | R | Wi-Fi feature capabilities (`7f000000` on R6 II) |
+| | `00020002` | W, N | Command channel (`0x0a` = request AP config, `0x01` = start Wi-Fi default/WPA3, `0x02` = stop Wi-Fi, `0x04 <u32-le>` = start with specific security type). Camera replies to `0x0a` via notification here. |
+| | `00020003` | R, I | Wi-Fi status indications: `[1, 3]` = start accepted, `[2, 3]` = AP ready, `[1, 4..9]` = refused (`subCode 7` = camera busy with Wi-Fi / showing error dialog) |
+| | `00020004` | R | Camera SoftAP SSID (NUL-terminated ASCII, e.g., `EOSR6m2-824_Canon0A`) |
+| | `00020005` | R | Supported Wi-Fi security types: up to five little-endian `u32` values (`22` / `0x16` = WPA3-SAE, `9` = WPA2-PSK) |
+| | `00020006` | R | Camera SoftAP password (8 ASCII chars, readable over encrypted BLE GATT — never log in plaintext) |
+| `00030000` (Remote) | `00030010` | W | Mode (`0x02` = remote shoot mode; write only on first shutter press, not during init) |
+| | `00030030` | W | Shutter (`00 01` = press, `00 02` = release) |
+| `00040000` (GPS) | `00040002` | W | `0x01` = enable location, then 20-byte `CanonGeo` packets |
+| | `00040003` | R, I | `0x03` = camera requests location, `0x02` = location confirmed active |
+
+---
+
+## 2. How BLE Wi-Fi Credentials Are Obtained (No Sniffing Needed)
+
+The camera leaves `00020004` (SSID) and `00020006` (password) empty—and ignores `0x0A` on `00020002`—unless the BLE state machine follows **Camera Connect's exact sequence**:
+
+### Reconnect Path (Already Paired)
+1. **Do NOT re-send phone identity (`03`/`04`/`05 02`) or write `MODE_SHOOT`.** Re-sending identity causes the R6 II to drop the BLE link after ~45 s and ignore Wi-Fi handoff requests.
+2. Read `00010005` (`CHR_PAIRING_STATE`).
+3. Enable indications/notifications on Canon's characteristics (`00010006`, `0001000c`, `00020003`, `00020002`, `00030001`, `00030002`, `00030011`, `00030021`, `00030031`, `00040003`).
+4. Read `00020001` (`CHR_WIFI_CAPS`).
+5. **Send `0x0A` (`WIFI_REQUEST_AP`) to `00020002` BEFORE writing `0x01` (`PAIRING_DONE`) to `0001000a`.**
+6. Wait for the notification on `00020002` (answered only once per BLE connection; cache the result!).
+7. Read `00020004` (SSID), `00020006` (password), and `00020005` (security types).
+8. Write `0x01` (`PAIRING_DONE` / `SUCCESS`) to `0001000a`. Only after this write completes is the session ready for Wi-Fi `START` and GPS requests.
+
+### First-Time Pairing From Scratch (Camera Connect Order)
+Verified from Camera Connect's `com.canon.eos.p.B` / `g.b` / `t0.c`:
+1. Subscribe to `00010006` (`CHR_NAME`) and write `[0x01]` + UTF-8/ASCII phone name to `00010006`.
+2. Wait for the user to confirm on the camera (`00010006` indicates `0x02` = `PAIR_ACCEPT`, `0x03` = `PAIR_REJECT`).
+3. Read `00010005`, subscribe to all characteristics above, and read `00020001`.
+4. Write to `0001000a` (`CHR_IDENTITY`) in order:
+   - `[0x03]` + 16-byte phone UUID (big-endian MSB+LSB)
+   - `[0x04]` + phone name
+   - `[0x05, 0x02]` (`TYPE = SMARTPHONE`)
+5. Call `0x0A` (`WIFI_REQUEST_AP`) on `00020002` and read SSID/password/security.
+6. Write `[0x01]` (`PAIRING_DONE`) to `0001000a`.
+
+### Parsing the `0x0A` TLV Response
+Example real R6 Mark II notification on `00020002`:
+```text
+7f10 1004 0201a8c0 0206 ffeeddccbbaa 3001 3c
+```
+- `7f 10`: 2-byte response header
+- TLV fields `[type: u8, len: u8, value: bytes]`:
+  - `0x10` (len 4): IPv4 address in **reversed byte order** (`02 01 a8 c0` → `192.168.1.2`)
+  - `0x02` (len 6): SoftAP BSSID in **reversed byte order** (`ff ee dd cc bb aa` → `aa:bb:cc:dd:ee:ff`)
+  - `0x30` (len 1): Suggested wait in units of 100 ms (`0x3c` = `60` → `6000 ms`)
+
+---
+
+## 3. Starting & Joining the Camera's 5 GHz Wi-Fi AP
+
+### WPA3 vs. WPA2 Start Opcodes
+Characteristic `00020005` on the R6 Mark II returns `[22, 9]`:
+- `22` (`0x16`) = **WPA3-SAE**
+- `9` (`0x09`) = **WPA2-PSK**
+
+Commands on `00020002`:
+- `01` (`WIFI_START`): Starts the camera's default 5 GHz SoftAP (`[RSN-PSK+SAE-CCMP-128]` — supports WPA3-SAE and WPA2-PSK, 802.11ac 433 Mbps).
+- `04 09 00 00 00` (`WIFI_START_WPA2`): Explicitly forces security type `9` (WPA2-PSK only).
+- `02` (`WIFI_STOP`): Stops the SoftAP cleanly.
+
+**Pitfall avoided:** Sending `04 09 00 00 00` while requesting `setWpa3Passphrase()` in Android's `WifiNetworkSpecifier` causes Android to never match the AP and time out. Use `01` with `setWpa3Passphrase()` when the phone supports WPA3 (`WifiManager.isWpa3SaeSupported`, which requires `ACCESS_WIFI_STATE`), and `04 09 00 00 00` with `setWpa2Passphrase()` otherwise.
+
+### Fast Joining & Android Platform Quirks
+- **Pre-join wait:** The camera reports `waitMs = 6000`, but Android's `WifiNetworkSpecifier` actively scans until the beacon appears. Waiting only `1200 ms` after `[2, 3]` Ready lets Android catch the very first beacon, shaving ~4–5 s off join time.
+- **Zero-tap auto-join:** Pinning `setBssid(MacAddress.fromString(bssid))` on `WifiNetworkSpecifier` makes Android remember the user's approval after the very first tap—all subsequent joins happen with zero prompts.
+- **OnePlus / OxygenOS quirk:** `Settings$NetworkRequestDialogActivity` is `singleTop`. If an old stale picker task is left open in Recents, it can silently swallow new `requestNetwork` callbacks (`No callback registered`).
+- **Always-on VPNs (Tailscale):** Non-bypassable VPNs block `bindProcessToNetwork()` / socket routing to the no-internet camera AP (`EPERM`). CamLink must be excluded in Tailscale's App-based split tunneling.
+- **Dual-network SFTP while shooting:** Even while CamLink is connected to the camera's no-internet 5 GHz SoftAP, `EosConnector.findInternetSocketFactory()` finds an active internet/VPN `Network` (cellular, home Wi-Fi, or VPN) and passes its `SocketFactory` into JSch (`session.setSocketFactory(...)`), allowing live SFTP uploads while shooting.
+
+---
+
+## 4. UPnP Discovery, Little-Endian `X_targetId` GUID, and PTP/IP Handshake
+
+Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will either time out or return `INIT_FAIL (reason = 1, REJECTED_INITIATOR)` unless the exact UPnP + GUID sequence is followed:
+
+1. **Never send a bare TCP reachability probe to port `15740`** before `PtpIpClient.connect()`. The camera only permits one PTP/IP session and a probe socket can confuse its listener.
+2. **Send SSDP `M-SEARCH`** to `239.255.255.250:1900` on a `DatagramSocket` bound to the camera `Network` (`network.bindSocket(sock)`):
+   - Smartphone service: `urn:schemas-canon-com:service:ICPO-SmartPhoneEOSSystemService:1`
+   - EOS Utility service (for direct computer-mode fallback): `urn:schemas-canon-com:service:ICPO-WFTEOSSystemService:1`
+3. **Fetch `/upnp/CameraDevDesc.xml` on port `49152` over a raw TCP socket** (`User-Agent: wsCDeviceDetector`). Android's `HttpURLConnection` rejects Canon's HTTP response framing on some firmware versions.
+4. **Decode `<ns:X_targetId>` with little-endian GUID field reversal:**
+   - Example XML returned by the R6 II:
+     ```xml
+     <ns:X_targetId xmlns:ns="urn:schemas-canon-com:schema-upnp">uuid:B663FE5A-1772-0444-9844-4615D7CF4C02</ns:X_targetId>
+     ```
+   - Canon serializes the 16-byte GUID in Microsoft little-endian `{u32, u16, u16, u8[8]}` order, whereas PTP/IP `InitCommandRequest` expects standard network order.
+   - Reversing bytes `[0..3]`, `[4..5]`, and `[6..7]` turns `B663FE5A-1772-0444-9844-4615D7CF4C02` into `5afe63b67217440498444615d7cf4c02`.
+   - When the camera is in unpaired direct-Wi-Fi mode, `X_targetId` ends in `FFFFFFFFFFFF`; in that case, CamLink sends its persistent `eosGuid` so the camera prompts the user to tap OK on screen.
+5. **Open PTP/IP command & event channels (`192.168.1.2:15740`):**
+   - Brief `~250 ms` pause after the description GET (with one fast `600 ms` retry on `ConnectException`/`EOFException`).
+   - Send `InitCommandRequest` (type 1) with the decoded 16-byte GUID and UTF-16LE `Build.MODEL`.
+   - Expect `InitCommandAck` (type 2) with connection number, then open the event socket and send `InitEventRequest` (type 3) → `InitEventAck` (type 4).
+   - Total post-Wi-Fi PTP/IP + EOS session open time on R6 Mark II: **~858 ms**.
+6. **Single-session rule:** Canon cameras allow only **one** active PTP/IP connection. `CameraWifiHub` serializes all commands, Live View frames, thumbnail fetches, downloads, and event polls on one shared `EosCamera` instance so Live View, Photos, and Auto-Backup never collide.
+
+---
+
+## 5. EOS PTP Operations, Properties & Events (Verified on R6 Mark II)
+
+### Session Startup
+1. `0x1001` (`GetDeviceInfo`) — returns model (`Canon EOS R6m2`) and 153 supported operations
+2. `0x1002` (`OpenSession`, `sessionId = 0x41`)
+3. `0x9114` (`EOS_SetRemoteMode`, `5`)
+4. `0x9115` (`EOS_SetEventMode`, `1`)
+5. `0x9116` (`EOS_GetEvent`) — initial dump of ~158 camera properties and available value lists
+
+### Live View, Clock & Shooting
+- `0x9110` (`EOS_SetDevicePropValueEx`) payload: `[len=12: u32, prop: u32, value: u32]` (little-endian)
+  - `0xD17C` (`PROP_CLOCK`): UTC Unix epoch seconds (`u32`)
+  - `0xD1B0` (`PROP_EVF_OUTPUT`): `3` = PC + camera LCD (`EVF_PC_AND_CAMERA`), `0` = off
+  - `0xD101` Aperture, `0xD102` Shutter, `0xD103` ISO, `0xD104` EV comp, `0xD106` Drive mode, `0xD107` Metering, `0xD109` White balance, `0xD1BA` AF area, `0xD1C9` Electronic level
+- `0x9153` (`EOS_GetViewFinderData`, params `0x200000, 0, 0`): returns JPEG frame (slice from `FF D8 FF` to last `FF D9`)
+- `0x9158` (`EOS_Zoom`, `1 | 5 | 10`): Live View magnification
+- Remote shutter in Live View: enter remote shooting (`0x9114(1)`, `0x9189(1)`, `0x9189(2)`), then `0x9128(3, 0)` press → hold → `0x9129(3)` release
+
+### Card Browsing, Thumbnails & Fast Downloads
+- `0x1004` (`GetStorageIDs`): returns card IDs (`0x00010001` = SD1, `0x00020001` = SD2)
+- `0x9102` (`EOS_GetStorageInfo`, `storageId`): capacity, free space, UTF-16LE label (`SD1` / `SD2`)
+- `0x9173` (`EOS_GetObjectInfoEx64LFN`, `storageId, 0, 0x200000`): returns **all** folders and media files on the card in one binary reply (5,278 items in ~2.85 s on R6 II):
+  - Header: `u32 count`
+  - Each record (`recSize` typically 60 bytes):
+    - `+0`: `u32 recSize`
+    - `+4`: `u32 handle`
+    - `+8`: `u32 storageId`
+    - `+12`: `u16 format` (`0x3001` folder, `0x3801` JPEG, `0xB108` CR3, `0xB103` CR2, `0xB982` MP4)
+    - `+24`: `u64 fileSize`
+    - `+32`: `u32 parentHandle`
+    - `+40`: ASCII NUL-terminated filename (`recSize - 44` bytes)
+    - `+(recSize - 4)`: `u32 unixTimestamp`
+- `0x910A` (`EOS_GetThumbEx`, `handle, 0x32000`) with fallback to standard `0x100A` (`GetThumb`)
+- `0x9174` (`EOS_GetPartialObjectEx64`, `handle, offsetLow, chunkSize, offsetHigh, 0`): 2 MB (`0x200000`) streaming chunks, sustained **~74.4 Mbps** on 5 GHz (16.4 MB `.CR3` in 1.76 s)
+- `0x1008` (`GetObjectInfo`, `handle`): standard PTP single-object metadata (storageId, format, size, UTF-16LE filename, capture timestamp) used for ~5 ms lookups on live capture events
+
+### Live Capture Events (Auto-Backup While Shooting)
+Inside `0x9116` (`EOS_GetEvent`) responses (`[size: u32, type: u32, payload...]`, terminated by `type == 0`):
+- `0xC189`: `PropChanged(prop, value)`
+- `0xC18A`: `AvailList(prop, values...)`
+- `0xC1A9` (`ObjectAddedNew`, verified in R6 II `shoot.pcapng`, 52 bytes):
+  - `+8`: `u32 handle`
+  - `+12`: `u16 format` (`0xB108` = CR3, `0x3801` = JPG, etc.)
+  - `+20`: `u64 sizeBytes`
+- Also supported for older bodies: `0xC1A7` (`ObjectAddedEx64`) and `0xC181` (`ObjectAddedEx`).
+
+---
+
+## 6. Fast `.CR3` → Full-Resolution JPEG + EXIF/GPS Extraction
+
+Canon `.CR3` files use ISO BMFF (`ftyp` / `moov` / `mdat`) containers (`Cr3Extractor.kt`):
+- **Full-res JPEG:** Track 1 (`moov/trak[0]`) stores a complete **6000×4000** JPEG inside `mdat` (located via `stsz` + `stco`/`co64`). Extracting it directly takes **~17 ms** on-device with zero RAW demosaicing.
+- **EXIF + GPS preservation:** Inside `moov/uuid` (`85c0b687-820f-11e0-8111-f4ce462b6a48`), Canon stores separate TIFF-headered metadata boxes:
+  - `CMT1` — IFD0 (Make, Model, Orientation, DateTime, etc.)
+  - `CMT2` — ExifIFD (ExposureTime, FNumber, ISO, LensModel, DateTimeOriginal, etc.)
+  - `CMT4` — GPSInfo IFD (Latitude, Longitude, Altitude, UTC timestamp)
+- `Cr3Extractor` merges `CMT1` + `CMT2` + `CMT4` into a single valid little-endian TIFF structure with relocated offsets and injects it as a JPEG `APP1 Exif\0\0` segment right after `FF D8`, so the extracted JPEG preserves full camera EXIF and GPS coordinates in Android's gallery and downstream photo libraries.
