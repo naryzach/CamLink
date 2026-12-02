@@ -27,6 +27,7 @@
     <!-- join the camera's own Wi-Fi network to move photos and show live view; INTERNET is Android's permission for any network socket, local ones too -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <!-- listen for the camera's answer to the discovery search (Android filters multicast unless an app asks) -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />

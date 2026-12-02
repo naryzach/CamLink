@@ -37,7 +37,7 @@ private class WifiFake(
         writes += Hex.encode(value)
         if (characteristic != CanonProtocol.CHR_WIFI_COMMAND) return true
         if (value.contentEquals(CanonProtocol.WIFI_REQUEST_AP)) answer?.let { flow.emit(Incoming(characteristic, Hex.decode(it))) }
-        if (value.contentEquals(CanonProtocol.WIFI_START) || value.contentEquals(CanonProtocol.WIFI_START_WPA3)) {
+        if (value.contentEquals(CanonProtocol.WIFI_START) || value.contentEquals(CanonProtocol.WIFI_START_WPA2)) {
             for ((code, sub) in statusAfterStart) flow.emit(Incoming(CanonProtocol.CHR_WIFI_STATUS, byteArrayOf(code.toByte(), sub.toByte())))
         }
         return true
@@ -129,9 +129,9 @@ class WifiHandoffTest {
     }
 
     @Test
-    fun `the wpa3 start sends type 9 least significant byte first`() = runTest {
+    fun `the wpa2 start sends type 9 least significant byte first`() = runTest {
         val camera = WifiFake()
-        WifiHandoff(camera).start(wpa3 = true)
+        WifiHandoff(camera).start(wpa2 = true)
         assertEquals(listOf("0409000000"), camera.writes)
     }
 

@@ -68,21 +68,32 @@ class LinkService : Service() {
      * Research version: it logs each step and then tries the camera's PTP/IP port. Needs Android's "allow this app to connect" tap the first time
      * (only while CamLink is on the screen) and CamLink left out of any VPN (a VPN that does not let apps bypass it blocks this).
      */
-    private suspend fun joinCameraNetwork(session: CanonSession) {
+    private suspend fun joinCameraNetwork(session: CanonSession, forceWpa2: Boolean = false) {
+        // wait until reconnect has sent "saying success", otherwise the camera silently ignores START
+        val ready = kotlinx.coroutines.withTimeoutOrNull(8_000) {
+            session.stage.first { it == CanonSession.Stage.Paired || it == CanonSession.Stage.LocationOn }
+        }
+        if (ready == null) {
+            LinkBus.log("join: camera session did not finish connecting in time")
+            return
+        }
         // the camera answers the settings request once per connection, so use what it told us when the connection was set up
         val ap = session.wifi.lastAccessPoint?.takeIf { it.hasCredentials } ?: session.wifi.requestAccessPoint()
         if (ap == null || !ap.hasCredentials) {
             LinkBus.log("join: the camera gave no network name/password (it must have been paired through Camera Connect)")
             return
         }
-        val wpa3 = 9 in ap.securityTypes
-        val started = session.wifi.start(wpa3 = wpa3)
-        LinkBus.log("join: start -> $started")
+        val wifiManager = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+        val phoneWpa3 = runCatching { wifiManager?.isWpa3SaeSupported == true }.getOrDefault(false)
+        val useWpa3 = !forceWpa2 && phoneWpa3 && (com.naryzach.camlink.canon.CanonProtocol.WIFI_SECURITY_WPA3 in ap.securityTypes)
+        // plain 01 starts the camera's default (WPA3 on R6 II); 04 09 00 00 00 explicitly asks for security type 9 (WPA2-PSK)
+        val started = session.wifi.start(wpa2 = !useWpa3)
+        LinkBus.log("join: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started")
         if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) return
         delay(ap.waitMs.toLong())
         cameraNetwork?.close()
         val joined = CameraWifi.join(
-            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("join: $it") }, bssid = ap.bssid, wpa3First = wpa3,
+            applicationContext, ap.ssid, ap.password, timeoutMs = 75_000, log = { LinkBus.log("join: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
             fallbackToWpa2 = false,
         )
         if (joined == null) {
@@ -311,8 +322,8 @@ class LinkService : Service() {
                                         val ap = session.wifi.requestAccessPoint()
                                         LinkBus.log("debug wifi ap: " + (ap?.let { "ip ${it.ip}, ssid '${it.ssid}', password ${it.password.length} chars" } ?: "no answer"))
                                     }
-                                    "start", "startwpa3" -> {
-                                        val result = session.wifi.start(wpa3 = command.action == "startwpa3")
+                                    "start", "startwpa2" -> {
+                                        val result = session.wifi.start(wpa2 = command.action == "startwpa2")
                                         LinkBus.log("debug wifi start: $result")
                                         if (result == com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
                                             // watch the network name and password for a few seconds while the camera's network is up, then switch it off
@@ -328,7 +339,8 @@ class LinkService : Service() {
                                         }
                                     }
                                     "stop" -> LinkBus.log("debug wifi stop: ${session.wifi.stop()}")
-                                    "join" -> joinCameraNetwork(session)
+                                    "join" -> joinCameraNetwork(session, forceWpa2 = false)
+                                    "joinwpa2" -> joinCameraNetwork(session, forceWpa2 = true)
                                     "leave" -> {
                                         cameraNetwork?.close()
                                         cameraNetwork = null

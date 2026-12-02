@@ -138,9 +138,9 @@ class CanonSession(
         gatt.read(CanonProtocol.WIFI_SERVICE, CanonProtocol.CHR_WIFI_CAPS)
         // Camera Connect's last setup step. The answer (and the Wi-Fi settings) come back only on this kind of connection.
         wifi.requestAccessPoint()
-        _stage.value = Stage.Paired
         log("saying success")
         if (!gatt.write(CanonProtocol.PAIRING_SERVICE, CanonProtocol.CHR_IDENTITY, CanonProtocol.PAIRING_DONE)) return Failure.WriteFailed("success")
+        _stage.value = Stage.Paired
         return null
     }
 

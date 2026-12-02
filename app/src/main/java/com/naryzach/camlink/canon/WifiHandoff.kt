@@ -87,8 +87,8 @@ class WifiHandoff(private val gatt: GattTransport, private val log: (String) -> 
         return Triple(ssid, password, security)
     }
 
-    /** Starts the camera's own network. [wpa3] sends the "security type 9" form that Camera Connect uses on phones that support WPA3. */
-    suspend fun start(wpa3: Boolean = false, timeoutMs: Long = 8_000): StartResult = coroutineScope {
+    /** Starts the camera's own network. Plain 01 uses the camera's default (WPA3 on R6 II); [wpa2] sends security type 9 (WPA2-PSK). */
+    suspend fun start(wpa2: Boolean = false, timeoutMs: Long = 8_000): StartResult = coroutineScope {
         val outcome = async(start = CoroutineStart.UNDISPATCHED) {
             withTimeoutOrNull(timeoutMs) {
                 gatt.incoming.first { message ->
@@ -99,7 +99,7 @@ class WifiHandoff(private val gatt: GattTransport, private val log: (String) -> 
                 }.value
             }
         }
-        val command = if (wpa3) CanonProtocol.WIFI_START_WPA3 else CanonProtocol.WIFI_START
+        val command = if (wpa2) CanonProtocol.WIFI_START_WPA2 else CanonProtocol.WIFI_START
         if (!gatt.write(CanonProtocol.WIFI_SERVICE, CanonProtocol.CHR_WIFI_COMMAND, command)) {
             outcome.cancel()
             return@coroutineScope StartResult.NoAnswer

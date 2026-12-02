@@ -56,18 +56,21 @@ object CanonProtocol {
     /** Read: the camera network's name (20 bytes of text). */
     val CHR_WIFI_SSID: UUID = canon(0x00020004)
 
-    /** Read: the security types the camera offers (up to five little-endian 32-bit numbers; 9 is WPA3). */
+    /** Read: the security types the camera offers (up to five little-endian 32-bit numbers; 22 is WPA3-SAE, 9 is WPA2-PSK). */
     val CHR_WIFI_SECURITY: UUID = canon(0x00020005)
 
     /** Read: the camera network's password (8 bytes of text). */
     val CHR_WIFI_PASSWORD: UUID = canon(0x00020006)
 
+    const val WIFI_SECURITY_WPA2 = 9
+    const val WIFI_SECURITY_WPA3 = 22
+
     val WIFI_REQUEST_AP: ByteArray = byteArrayOf(0x0a)
     val WIFI_START: ByteArray = byteArrayOf(0x01)
     val WIFI_STOP: ByteArray = byteArrayOf(0x02)
 
-    /** "Start, and use security type 9 (WPA3)": the 4-byte number goes out least significant byte first. */
-    val WIFI_START_WPA3: ByteArray = byteArrayOf(0x04, 0x09, 0x00, 0x00, 0x00)
+    /** "Start, and use security type 9 (WPA2-PSK)": the 4-byte number goes out least significant byte first. */
+    val WIFI_START_WPA2: ByteArray = byteArrayOf(0x04, 0x09, 0x00, 0x00, 0x00)
 
     /** Characteristics Camera Connect subscribes to when it reconnects, in the order it does. */
     val RECONNECT_SUBSCRIPTIONS: List<Pair<UUID, UUID>> = listOf(
