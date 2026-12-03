@@ -264,7 +264,13 @@ object EosConnector {
                 }
             }
         }
-        return Result.Failed("Could not talk to the camera at $host: ${lastErr?.javaClass?.simpleName ?: ""} ${lastErr?.message ?: ""}".trim())
+        val msg = lastErr?.message.orEmpty()
+        if (msg.contains("EPERM", ignoreCase = true) || msg.contains("Operation not permitted", ignoreCase = true)) {
+            return Result.Failed(
+                "Blocked by an active VPN (Tailscale). Open Tailscale → Settings → Split Tunneling and exclude CamLink, then tap Try again.",
+            )
+        }
+        return Result.Failed("Could not talk to the camera at $host: ${lastErr?.javaClass?.simpleName ?: ""} $msg".trim())
     }
 
     /** Direct Wi-Fi connection without BLE (supports both "Connect to smartphone" and "EOS Utility" modes). */

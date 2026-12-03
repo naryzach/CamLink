@@ -40,6 +40,8 @@ object PhotosController {
         val thumbPaths: Map<Int, String> = emptyMap(),
         val download: DownloadProgress? = null,
         val notice: String = "",
+        val connectMode: CameraWifiHub.ConnectMode = CameraWifiHub.ConnectMode.Auto,
+        val connectingSinceMs: Long = 0L,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -62,11 +64,25 @@ object PhotosController {
                     }
                     CameraWifiHub.PhaseState.Connecting -> {
                         loadedForSession = false
-                        _ui.update { it.copy(phase = Phase.Connecting, message = hub.message.ifEmpty { "Connecting to camera…" }) }
+                        _ui.update {
+                            it.copy(
+                                phase = Phase.Connecting,
+                                message = hub.message.ifEmpty { "Connecting to camera…" },
+                                connectMode = hub.connectMode,
+                                connectingSinceMs = hub.connectingSinceMs,
+                            )
+                        }
                     }
                     CameraWifiHub.PhaseState.Failed -> {
                         loadedForSession = false
-                        _ui.update { it.copy(phase = Phase.Failed, message = hub.message, download = null) }
+                        _ui.update {
+                            it.copy(
+                                phase = Phase.Failed,
+                                message = hub.message,
+                                download = null,
+                                connectMode = hub.connectMode,
+                            )
+                        }
                     }
                     CameraWifiHub.PhaseState.Connected -> {
                         if (!loadedForSession) {
@@ -118,8 +134,38 @@ object PhotosController {
         active = true
         loadedForSession = false
         thumbRequested.clear()
-        _ui.value = UiState(phase = Phase.Connecting, message = "Connecting to camera…")
+        _ui.value = UiState(phase = Phase.Connecting, message = "Waking camera Wi-Fi…", connectingSinceMs = System.currentTimeMillis())
         CameraWifiHub.retry(app, CameraWifiHub.Consumer.Photos)
+    }
+
+    fun connectViaEosUtility(context: Context, ssid: String, password: String) {
+        val app = context.applicationContext
+        appContext = app
+        active = true
+        loadedForSession = false
+        thumbRequested.clear()
+        _ui.value = UiState(
+            phase = Phase.Connecting,
+            message = "Joining $ssid…",
+            connectMode = CameraWifiHub.ConnectMode.DirectWifi,
+            connectingSinceMs = System.currentTimeMillis(),
+        )
+        CameraWifiHub.connectViaEosUtility(app, CameraWifiHub.Consumer.Photos, ssid, password)
+    }
+
+    fun connectOnCurrentWifi(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        active = true
+        loadedForSession = false
+        thumbRequested.clear()
+        _ui.value = UiState(
+            phase = Phase.Connecting,
+            message = "Looking for camera on current Wi-Fi…",
+            connectMode = CameraWifiHub.ConnectMode.CurrentWifi,
+            connectingSinceMs = System.currentTimeMillis(),
+        )
+        CameraWifiHub.connectOnCurrentWifi(app, CameraWifiHub.Consumer.Photos)
     }
 
     fun disconnect() {

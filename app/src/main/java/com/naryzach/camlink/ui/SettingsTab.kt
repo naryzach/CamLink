@@ -79,20 +79,20 @@ fun SettingsTab(p: PermissionActions) {
             )
         }
 
-        // Collapsible direct Wi-Fi fallback (no Bluetooth needed)
+        // Collapsible EOS Utility / manual Wi-Fi (only used when explicitly triggered, never auto-fallback)
         val directSummary = when {
-            settings.cameraIp.isNotBlank() -> "IP: ${settings.cameraIp}"
-            settings.wifiSsid.isNotBlank() -> "SSID: ${settings.wifiSsid}"
+            settings.cameraIp.isNotBlank() -> "Manual IP: ${settings.cameraIp}"
+            settings.wifiSsid.isNotBlank() -> "Saved SSID: ${settings.wifiSsid}"
             else -> "Optional — automatic via Bluetooth"
         }
         Collapsible(
-            title = "Direct Wi-Fi (no Bluetooth)",
+            title = "EOS Utility / manual Wi-Fi",
             summary = directSummary,
             initiallyExpanded = settings.camera == null,
         ) {
             Text(
-                "With Bluetooth paired, CamLink wakes 5 GHz Wi-Fi automatically (exclude CamLink from Tailscale split tunneling). " +
-                    "To connect from scratch without Bluetooth, open \"Connect to smartphone\" on the camera and enter its Wi-Fi name and password here.",
+                "With Bluetooth paired, CamLink wakes 5 GHz Wi-Fi automatically (exclude CamLink in Tailscale → Split Tunneling). " +
+                    "Saved EOS Utility Wi-Fi details are never tried automatically — they only pre-fill the manual EOS Utility prompt if you choose it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

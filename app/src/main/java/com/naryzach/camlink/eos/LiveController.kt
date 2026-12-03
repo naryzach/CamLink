@@ -27,6 +27,8 @@ object LiveController {
         val props: Map<Int, Int> = emptyMap(),
         val available: Map<Int, List<Int>> = emptyMap(),
         val shots: Int = 0,
+        val connectMode: CameraWifiHub.ConnectMode = CameraWifiHub.ConnectMode.Auto,
+        val connectingSinceMs: Long = 0L,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -51,6 +53,8 @@ object LiveController {
                 props = s.props,
                 available = s.available,
                 shots = s.shots,
+                connectMode = s.connectMode,
+                connectingSinceMs = s.connectingSinceMs,
             )
         }
         .stateIn(scope, SharingStarted.Eagerly, UiState())
@@ -61,6 +65,14 @@ object LiveController {
 
     fun retry(context: Context) {
         CameraWifiHub.retry(context, CameraWifiHub.Consumer.LiveView, autoStartLiveView = true)
+    }
+
+    fun connectViaEosUtility(context: Context, ssid: String, password: String) {
+        CameraWifiHub.connectViaEosUtility(context, CameraWifiHub.Consumer.LiveView, ssid, password, autoStartLiveView = true)
+    }
+
+    fun connectOnCurrentWifi(context: Context) {
+        CameraWifiHub.connectOnCurrentWifi(context, CameraWifiHub.Consumer.LiveView, autoStartLiveView = true)
     }
 
     fun disconnect() {

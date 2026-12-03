@@ -73,12 +73,14 @@ import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.SavedPhoto
 import com.naryzach.camlink.eos.CameraMediaItem
+import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.eos.PhotosController
 import com.naryzach.camlink.sync.NasBrowserController
 import com.naryzach.camlink.sync.RemoteFile
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -140,6 +142,18 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     var selectedHandles by remember { mutableStateOf(emptySet<Int>()) }
     var inspecting by remember { mutableStateOf<CameraMediaItem?>(null) }
+    var showSlowPrompt by remember { mutableStateOf(false) }
+    var showEosDialog by remember { mutableStateOf(false) }
+    var snoozeCount by remember { mutableStateOf(0) }
+
+    LaunchedEffect(ui.phase, ui.connectMode, ui.connectingSinceMs, snoozeCount) {
+        showSlowPrompt = false
+        if (ui.phase == PhotosController.Phase.Connecting && ui.connectMode == CameraWifiHub.ConnectMode.Auto) {
+            val waitMs = if (snoozeCount == 0) 9_000L else 20_000L
+            delay(waitMs)
+            showSlowPrompt = true
+        }
+    }
 
     val downloadedNames = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone }.map { it.sourceFilename }.toSet() }
     val backedUpNames = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp }.map { it.sourceFilename }.toSet() }
@@ -189,10 +203,29 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
             ) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
-                    Text(ui.message.ifEmpty { "Connecting…" }, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { PhotosController.disconnect() }) { Text("Cancel", maxLines = 1) }
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                        Text(ui.message.ifEmpty { "Waking camera Wi-Fi…" }, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { PhotosController.disconnect() }) { Text("Cancel", maxLines = 1) }
+                    }
+                    if (showSlowPrompt) {
+                        Text(
+                            "Taking longer than usual? Keep waiting for automatic camera Wi-Fi, or switch to a manual EOS Utility connection.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = { snoozeCount++ },
+                                modifier = Modifier.weight(1f).height(42.dp),
+                            ) { Text("Keep waiting", maxLines = 1) }
+                            FilledTonalButton(
+                                onClick = { showEosDialog = true },
+                                modifier = Modifier.weight(1f).height(42.dp),
+                            ) { Text("EOS Utility…", maxLines = 1) }
+                        }
+                    }
                 }
             }
         }
@@ -206,10 +239,19 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                     Text("Could not connect", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(ui.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
-                        onClick = { PhotosController.retry(context) },
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        onClick = {
+                            snoozeCount = 0
+                            PhotosController.retry(context)
+                        },
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
                     ) {
                         Text("Try again", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { showEosDialog = true },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) {
+                        Text("Connect via EOS Utility Wi-Fi…", maxLines = 1)
                     }
                 }
             }
@@ -349,6 +391,14 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 }
             }
         }
+    }
+
+    if (showEosDialog) {
+        EosUtilityDialog(
+            onJoinWifi = { ssid, pass -> PhotosController.connectViaEosUtility(context, ssid, pass) },
+            onUseCurrentWifi = { PhotosController.connectOnCurrentWifi(context) },
+            onDismiss = { showEosDialog = false },
+        )
     }
 
     inspecting?.let { item ->

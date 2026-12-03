@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.Eos
 import com.naryzach.camlink.eos.EosValues
 import com.naryzach.camlink.eos.LiveController
@@ -160,6 +161,18 @@ fun LiveScreen(onClose: () -> Unit) {
     var showGrid by rememberSaveable { mutableStateOf(true) }
     var showHistogram by rememberSaveable { mutableStateOf(false) }
     var picking by remember { mutableStateOf<CameraControl?>(null) }
+    var showSlowPrompt by remember { mutableStateOf(false) }
+    var showEosDialog by remember { mutableStateOf(false) }
+    var snoozeCount by remember { mutableStateOf(0) }
+
+    LaunchedEffect(ui.phase, ui.connectMode, ui.connectingSinceMs, snoozeCount) {
+        showSlowPrompt = false
+        if (ui.phase == LiveController.Phase.Connecting && ui.connectMode == CameraWifiHub.ConnectMode.Auto) {
+            val waitMs = if (snoozeCount == 0) 9_000L else 20_000L
+            delay(waitMs)
+            showSlowPrompt = true
+        }
+    }
 
     DisposableEffect(Unit) {
         LiveController.connect(context)
@@ -188,11 +201,45 @@ fun LiveScreen(onClose: () -> Unit) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         CircularProgressIndicator(color = StudioAccent, strokeWidth = 3.dp)
                         Text(
-                            ui.message.ifEmpty { "Connecting to camera…" },
+                            ui.message.ifEmpty { "Waking camera Wi-Fi…" },
                             color = StudioText,
                             style = MaterialTheme.typography.titleMedium,
                             textAlign = TextAlign.Center,
                         )
+                        if (showSlowPrompt) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(StudioSurface)
+                                    .border(1.dp, StudioBorder, RoundedCornerShape(14.dp))
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    "Taking longer than usual?",
+                                    color = StudioText,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "Make sure your camera is awake on the shooting screen. You can keep waiting for automatic Wi-Fi, or switch to a manual EOS Utility connection.",
+                                    color = StudioMuted,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { snoozeCount++ },
+                                        modifier = Modifier.weight(1f).height(42.dp),
+                                    ) { Text("Keep waiting", color = StudioText, maxLines = 1) }
+                                    Button(
+                                        onClick = { showEosDialog = true },
+                                        colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
+                                        modifier = Modifier.weight(1f).height(42.dp),
+                                    ) { Text("EOS Utility…", fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -205,20 +252,22 @@ fun LiveScreen(onClose: () -> Unit) {
                             .clip(RoundedCornerShape(16.dp))
                             .background(StudioSurface)
                             .padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text("Couldn't connect to camera", color = StudioText, style = MaterialTheme.typography.titleLarge)
                         Text(ui.message, color = StudioMuted, style = MaterialTheme.typography.bodyMedium)
                         Button(
-                            onClick = { LiveController.retry(context) },
+                            onClick = {
+                                snoozeCount = 0
+                                LiveController.retry(context)
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                         ) { Text("Try again", fontWeight = FontWeight.SemiBold) }
-                        Text(
-                            "With Bluetooth connected, CamLink wakes 5 GHz Wi-Fi automatically. Without Bluetooth, enter your camera's Wi-Fi name & password under Settings → Camera Wi-Fi.",
-                            color = StudioMuted,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        OutlinedButton(
+                            onClick = { showEosDialog = true },
+                            modifier = Modifier.fillMaxWidth().height(44.dp),
+                        ) { Text("Connect via EOS Utility Wi-Fi…", color = StudioText, maxLines = 1) }
                     }
                 }
             }
@@ -286,6 +335,14 @@ fun LiveScreen(onClose: () -> Unit) {
                 }
             }
         }
+    }
+
+    if (showEosDialog) {
+        EosUtilityDialog(
+            onJoinWifi = { ssid, pass -> LiveController.connectViaEosUtility(context, ssid, pass) },
+            onUseCurrentWifi = { LiveController.connectOnCurrentWifi(context) },
+            onDismiss = { showEosDialog = false },
+        )
     }
 
     picking?.let { control ->
