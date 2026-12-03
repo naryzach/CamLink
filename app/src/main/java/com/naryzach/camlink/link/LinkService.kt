@@ -96,9 +96,10 @@ class LinkService : Service() {
         // plain 01 starts the camera's default (WPA3 on R6 II); 04 09 00 00 00 explicitly asks for security type 9 (WPA2-PSK)
         var started = session.wifi.start(wpa2 = !useWpa3)
         if (started is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused && started.subCode == 7) {
-            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); retrying in 2 s")
-            onStatus("Camera Wi-Fi busy, retrying…")
-            delay(2_000)
+            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); sending stop + retrying in 3.5 s")
+            onStatus("Resetting camera Wi-Fi…")
+            session.wifi.stop()
+            delay(3_500)
             started = session.wifi.start(wpa2 = !useWpa3)
         }
         LinkBus.log("wifi handoff: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started (${System.currentTimeMillis() - tStart}ms)")
@@ -152,6 +153,7 @@ class LinkService : Service() {
         probeLive: Boolean = false,
         probePhotos: Boolean = false,
         probeProps: Boolean = false,
+        probeControls: Boolean = false,
     ) {
         val result = acquireCameraWifi(session, forceWpa2 = forceWpa2)
         if (result !is WifiHandoffResult.Joined) {
@@ -293,6 +295,49 @@ class LinkService : Service() {
                         cam.stopLiveView()
                         java.io.File(applicationContext.filesDir, "props_probe.txt").writeText(sb.toString())
                         LinkBus.log("propsprobe: wrote ${sb.length} chars to files/props_probe.txt")
+                    }
+                    if (probeControls) {
+                        val lvOk = cam.startLiveView()
+                        delay(400)
+                        cam.pollEvents()
+                        val props = cam.props.value
+                        val avail = cam.available.value
+                        val aeMode = props[com.naryzach.camlink.eos.Eos.PROP_AE_MODE]
+                        LinkBus.log("ctrlprobe: startLiveView=$lvOk aeMode=0x%x".format(aeMode ?: -1))
+                        // Safely test changing & immediately restoring ISO, Av, EV, WB, Drive, AF Method
+                        for (prop in listOf(
+                            com.naryzach.camlink.eos.Eos.PROP_AV,
+                            com.naryzach.camlink.eos.Eos.PROP_TV,
+                            com.naryzach.camlink.eos.Eos.PROP_ISO,
+                            com.naryzach.camlink.eos.Eos.PROP_EXP_COMP,
+                            com.naryzach.camlink.eos.Eos.PROP_WB,
+                            com.naryzach.camlink.eos.Eos.PROP_DRIVE_MODE,
+                            com.naryzach.camlink.eos.Eos.PROP_METERING,
+                            com.naryzach.camlink.eos.Eos.PROP_AF_METHOD,
+                        )) {
+                            val cur = props[prop]
+                            val opts = avail[prop].orEmpty()
+                            val alt = opts.firstOrNull { it != cur }
+                            if (cur != null && alt != null) {
+                                val setOk = cam.setProp(prop, alt)
+                                delay(150)
+                                cam.pollEvents()
+                                val after = cam.props.value[prop]
+                                val restoreOk = cam.setProp(prop, cur)
+                                delay(100)
+                                cam.pollEvents()
+                                LinkBus.log("ctrlprobe: prop 0x%04x cur=0x%x -> alt=0x%x setOk=%s after=0x%x restoreOk=%s".format(prop, cur, alt, setOk, after ?: -1, restoreOk))
+                            } else {
+                                LinkBus.log("ctrlprobe: prop 0x%04x cur=%s avail=%d (skip)".format(prop, cur?.let { "0x%x".format(it) } ?: "null", opts.size))
+                            }
+                        }
+                        val z5 = cam.zoom(5)
+                        delay(200)
+                        val z1 = cam.zoom(1)
+                        val dlN = cam.driveLens(com.naryzach.camlink.eos.Eos.LENS_NEAR_1)
+                        val dlF = cam.driveLens(com.naryzach.camlink.eos.Eos.LENS_FAR_1)
+                        LinkBus.log("ctrlprobe: zoom5=$z5 zoom1=$z1 driveNear=$dlN driveFar=$dlF")
+                        cam.stopLiveView()
                     }
                     cam.close()
                 }
@@ -539,6 +584,7 @@ class LinkService : Service() {
                                     "liveprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeLive = true)
                                     "photoprobe" -> joinCameraNetwork(session, forceWpa2 = false, probePhotos = true)
                                     "propsprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeProps = true)
+                                    "ctrlprobe" -> joinCameraNetwork(session, forceWpa2 = false, probeControls = true)
                                     "leave" -> {
                                         cameraNetwork?.close()
                                         cameraNetwork = null

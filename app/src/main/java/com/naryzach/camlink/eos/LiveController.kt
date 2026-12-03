@@ -88,15 +88,25 @@ object LiveController {
     }
 
     fun setProp(prop: Int, value: Int) = CameraWifiHub.enqueue { camera ->
-        camera.setProp(prop, value)
+        val ok = camera.setProp(prop, value)
         camera.pollEvents()
         CameraWifiHub.publishProps(camera)
+        if (!ok) {
+            CameraWifiHub.setNotice("Camera refused setting (check mode dial / lens)")
+        } else {
+            CameraWifiHub.setNotice("")
+        }
     }
 
     fun setLiveView(on: Boolean) = CameraWifiHub.setLiveView(on)
 
     fun zoom(level: Int) = CameraWifiHub.enqueue { camera ->
-        if (camera.zoom(level)) CameraWifiHub.setZoomLevel(level)
+        if (camera.zoom(level)) {
+            CameraWifiHub.setZoomLevel(level)
+            CameraWifiHub.setNotice("")
+        } else {
+            CameraWifiHub.setNotice("Zoom ${level}× not available in current AF/mode")
+        }
     }
 
     /**

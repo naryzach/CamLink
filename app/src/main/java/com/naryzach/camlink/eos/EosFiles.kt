@@ -166,7 +166,12 @@ object EosFiles {
         if (filename.isEmpty()) return null
         val captureDate = readPtpString(b).trim()
         val epoch = parsePtpDate(captureDate) ?: (System.currentTimeMillis() / 1000L)
-        val finalSize = if (fallbackSizeBytes > 0L) fallbackSizeBytes else size32
+        // Prefer standard GetObjectInfo compressedSize for all files < 4 GB; fall back to 64-bit event size only for >= 4 GB videos
+        val finalSize = when {
+            size32 in 1L until 0xFFFF_FFFFL -> size32
+            fallbackSizeBytes in 1L until 100_000_000_000L -> fallbackSizeBytes
+            else -> size32
+        }
         return CameraMediaItem(
             handle = handle,
             storageId = storageId,

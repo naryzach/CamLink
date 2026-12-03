@@ -68,9 +68,12 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     }
 
     fun setProp(prop: Int, value: Int): Boolean {
-        val ok = client.operationOut(Eos.OP_SET_PROP, Eos.setPropPayload(prop, value)).ok
-        log("set 0x%04x = 0x%x: %s".format(prop, value, if (ok) "ok" else "refused"))
-        return ok
+        if (prop != Eos.PROP_CLOCK && prop != Eos.PROP_EVF_OUTPUT) {
+            enterRemoteShooting()
+        }
+        val reply = client.operationOut(Eos.OP_SET_PROP, Eos.setPropPayload(prop, value))
+        log("set 0x%04x = 0x%x -> 0x%04x (%s)".format(prop, value, reply.code, if (reply.ok) "ok" else "refused"))
+        return reply.ok
     }
 
     /** Sets the camera's clock. The camera shows local time using the time zone it already has, so only UTC seconds are sent. */
@@ -97,15 +100,22 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
 
     private var remoteShooting = false
 
-    /** What EOS Utility does when its remote shooting window opens: remote mode 1, then two commands whose meaning is not known (0x9189 with 1 and 2). */
-    private fun enterRemoteShooting() {
+    /**
+     * Switches the camera from transfer mode (remote mode 5) into full remote shooting mode (remote mode 1)
+     * so shooting properties (Av, Tv, ISO, EV, WB, Drive, AF, etc.), zoom, and shutter release are accepted.
+     */
+    fun enterRemoteShooting() {
         if (remoteShooting) return
-        log("remote shooting mode -> 0x%04x".format(client.operation(Eos.OP_SET_REMOTE_MODE, 1).code))
+        val r1 = client.operation(Eos.OP_SET_REMOTE_MODE, 1)
+        log("remote shooting mode(1) -> 0x%04x".format(r1.code))
         for (p in 1..2) log("0x9189($p) -> 0x%04x".format(client.operation(0x9189, p).code))
         remoteShooting = true
+        // Refresh properties & available lists now that remote shooting mode is active
+        pollEvents()
     }
 
     fun startLiveView(): Boolean {
+        enterRemoteShooting()
         liveViewOn = setProp(Eos.PROP_EVF_OUTPUT, Eos.EVF_PC_AND_CAMERA)
         return liveViewOn
     }
@@ -137,27 +147,49 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     fun rawOp(code: Int, vararg params: Int): Int = client.operation(code, *params).code
 
     /** 1, 5 or 10 (times magnification). */
-    fun zoom(level: Int): Boolean = client.operation(Eos.OP_ZOOM, level).ok
+    fun zoom(level: Int): Boolean {
+        enterRemoteShooting()
+        val reply = client.operation(Eos.OP_ZOOM, level)
+        log("zoom($level) -> 0x%04x".format(reply.code))
+        return reply.ok
+    }
 
     /** Pans the magnified Live View box to ([x], [y]) in the camera's coordinate space. */
-    fun setZoomPosition(x: Int, y: Int): Boolean = client.operation(Eos.OP_ZOOM_POSITION, x, y).ok
+    fun setZoomPosition(x: Int, y: Int): Boolean {
+        val reply = client.operation(Eos.OP_ZOOM_POSITION, x, y)
+        log("zoomPos($x,$y) -> 0x%04x".format(reply.code))
+        return reply.ok
+    }
 
     /** Sets Touch AF position to ([x], [y]) in the camera's Live View coordinate space and triggers AF. */
     fun touchAf(x: Int, y: Int): Boolean {
-        val posOk = client.operation(Eos.OP_TOUCH_AF_POSITION, 3, x, y).ok
-        val afOk = client.operation(Eos.OP_DO_AF).ok
-        log("touchAf($x,$y) pos=$posOk doAf=$afOk")
-        return posOk || afOk
+        val posReply = client.operation(Eos.OP_TOUCH_AF_POSITION, 3, x, y)
+        val afReply = client.operation(Eos.OP_DO_AF)
+        log("touchAf($x,$y) pos=0x%04x doAf=0x%04x".format(posReply.code, afReply.code))
+        return posReply.ok || afReply.ok
     }
 
     /** Triggers autofocus (equivalent to AF-ON / half-press). */
-    fun doAf(): Boolean = client.operation(Eos.OP_DO_AF).ok
+    fun doAf(): Boolean {
+        val reply = client.operation(Eos.OP_DO_AF)
+        log("doAf -> 0x%04x".format(reply.code))
+        return reply.ok
+    }
 
     /** Cancels an active autofocus operation. */
-    fun cancelAf(): Boolean = client.operation(Eos.OP_AF_CANCEL).ok
+    fun cancelAf(): Boolean {
+        val reply = client.operation(Eos.OP_AF_CANCEL)
+        log("cancelAf -> 0x%04x".format(reply.code))
+        return reply.ok
+    }
 
     /** Manually drives lens focus near/far (see [Eos.LENS_NEAR_1]..[Eos.LENS_FAR_3]). */
-    fun driveLens(step: Int): Boolean = client.operation(Eos.OP_DRIVE_LENS, step).ok
+    fun driveLens(step: Int): Boolean {
+        enterRemoteShooting()
+        val reply = client.operation(Eos.OP_DRIVE_LENS, step)
+        log("driveLens(0x%04x) -> 0x%04x".format(step, reply.code))
+        return reply.ok
+    }
 
     /** Lists the memory cards currently inserted in the camera (for example SD1 and SD2). */
     fun listStorages(): List<CameraStorage> {

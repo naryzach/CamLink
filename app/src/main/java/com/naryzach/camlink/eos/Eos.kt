@@ -119,10 +119,10 @@ object EosEvents {
                     }
                     events += EosEvent.AvailList(prop, values)
                 }
-                Eos.EVENT_OBJECT_ADDED_NEW -> if (size >= 28) {
+                Eos.EVENT_OBJECT_ADDED_NEW -> if (size >= 24) {
                     val handle = b.getInt(offset + 8)
                     val format = b.getShort(offset + 12).toInt() and 0xFFFF
-                    val sizeBytes = b.getLong(offset + 20)
+                    val sizeBytes = b.getInt(offset + 20).toLong() and 0xFFFF_FFFFL
                     events += EosEvent.ObjectAdded(handle, 0, format, sizeBytes)
                 }
                 Eos.EVENT_OBJECT_ADDED_EX64 -> if (size >= 32) {

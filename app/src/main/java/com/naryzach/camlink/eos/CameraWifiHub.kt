@@ -440,6 +440,7 @@ object CameraWifiHub {
             }
             if (liveViewWanted && !camera.liveViewOn) {
                 val ok = camera.startLiveView()
+                publishProps(camera)
                 _state.update { it.copy(liveViewOn = ok) }
                 log("auto-started live view: $ok")
             }
