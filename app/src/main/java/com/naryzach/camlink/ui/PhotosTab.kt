@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Videocam
@@ -42,6 +43,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,6 +66,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
@@ -71,6 +75,9 @@ import com.naryzach.camlink.data.SavedPhoto
 import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.eos.PhotosController
+import com.naryzach.camlink.sync.NasBrowserController
+import com.naryzach.camlink.sync.RemoteFile
+import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -86,8 +93,9 @@ private val RAW_MODES = listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to
 fun PhotosTab() {
     var tabIndex by rememberSaveable { mutableStateOf(0) }
     val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
+    val nasUi by NasBrowserController.ui.collectAsStateWithLifecycle()
     val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
-    val backedUpPhotos = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp } }
+    val backedUpCount = if (nasUi.loadedOnce) nasUi.files.size else savedPhotos.count { it.isBackedUp }
 
     Column(
         Modifier
@@ -107,7 +115,7 @@ fun PhotosTab() {
             options = listOf(
                 "Camera",
                 if (onPhonePhotos.isEmpty()) "Phone" else "Phone (${onPhonePhotos.size})",
-                if (backedUpPhotos.isEmpty()) "Backed up" else "Backed (${backedUpPhotos.size})",
+                if (backedUpCount == 0) "NAS" else "NAS ($backedUpCount)",
             ),
             selectedIndex = tabIndex,
             onSelect = { tabIndex = it },
@@ -120,11 +128,7 @@ fun PhotosTab() {
                 emptyTitle = "No photos on phone yet",
                 emptyHint = "Connect on the Camera tab to browse your SD cards and download JPEGs, original RAW (.CR3) files, or both.",
             )
-            else -> SavedPhotosGrid(
-                photos = backedUpPhotos,
-                emptyTitle = "Nothing backed up yet",
-                emptyHint = "Set up your SFTP server on the Sync tab to automatically back up full-quality shots as you shoot or back up your entire card.",
-            )
+            else -> NasPhotosSection()
         }
     }
 }
@@ -567,6 +571,369 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                             .background(Color.Black.copy(alpha = 0.6f), CircleShape)
                             .padding(2.dp),
                     )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.NasPhotosSection() {
+    val context = LocalContext.current
+    val cfg by SyncPrefs.config.collectAsStateWithLifecycle()
+    val ui by NasBrowserController.ui.collectAsStateWithLifecycle()
+    var viewing by remember { mutableStateOf<RemoteFile?>(null) }
+
+    LaunchedEffect(cfg.host, cfg.remoteDir, cfg.isConfigured) {
+        if (cfg.isConfigured && !ui.loadedOnce && !ui.loading) {
+            NasBrowserController.refresh(context)
+        }
+    }
+
+    if (!cfg.isConfigured) {
+        Card(
+            Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Connect your NAS", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Set up your Proxmox / SFTP server on the Sync tab to back up full-quality RAW & JPEG shots and browse them right here.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    // Header row: host summary + optional Immich gallery button + refresh
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                "${cfg.host} · ${cfg.remoteDir}",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                if (ui.loading) "Loading NAS folder…" else "${ui.files.size} backed up file(s)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        if (cfg.galleryUrl.isNotBlank()) {
+            FilledTonalButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(cfg.galleryUrl.trim())))
+                    }
+                },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                Text(" Immich", maxLines = 1)
+            }
+        }
+        IconButton(
+            onClick = { NasBrowserController.refresh(context) },
+            enabled = !ui.loading,
+            modifier = Modifier.size(36.dp),
+        ) {
+            Icon(Icons.Filled.Refresh, contentDescription = "Refresh NAS")
+        }
+    }
+
+    if (ui.notice.isNotEmpty()) {
+        Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 2)
+    }
+
+    if (ui.saving) {
+        LinearProgressIndicator(
+            progress = { ui.downloadProgress },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    when {
+        ui.loading && ui.files.isEmpty() -> {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
+                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                    Text("Connecting to ${cfg.host}…", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        ui.error.isNotEmpty() && ui.files.isEmpty() -> {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Could not reach NAS", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(ui.error, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Button(
+                        onClick = { NasBrowserController.refresh(context) },
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                    ) { Text("Try again", maxLines = 1) }
+                }
+            }
+        }
+        ui.files.isEmpty() -> {
+            Card(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("NAS folder is empty", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "Turn on Auto-backup while shooting or tap \"Back up entire card\" on the Sync tab — photos will appear here and in Immich automatically.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        else -> {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+            ) {
+                items(ui.files, key = { it.remotePath }) { file ->
+                    val previewPath = ui.previewPaths[file.filename]
+                    val bmp by loadBitmapState(previewPath)
+                    Box(
+                        Modifier
+                            .aspectRatio(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .clickable { viewing = file },
+                    ) {
+                        if (bmp != null) {
+                            Image(bitmap = bmp!!, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        } else {
+                            Column(
+                                Modifier.align(Alignment.Center).padding(6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    if (file.isVideo) Icons.Filled.Videocam else Icons.Filled.Photo,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                    modifier = Modifier.size(24.dp),
+                                )
+                                Text(
+                                    file.filename,
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Text(
+                            file.formatBadge,
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(4.dp)
+                                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                        Icon(
+                            Icons.Filled.CloudDone,
+                            contentDescription = "On NAS",
+                            tint = Color(0xFF4DA3FF),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(18.dp)
+                                .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                                .padding(2.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    viewing?.let { file ->
+        NasPhotoViewerDialog(
+            file = file,
+            initialPreviewPath = ui.previewPaths[file.filename],
+            galleryUrl = cfg.galleryUrl,
+            saving = ui.saving,
+            progress = ui.downloadProgress,
+            onSave = { asJpeg ->
+                NasBrowserController.saveToPhone(context, file, convertRawToJpeg = asJpeg)
+            },
+            onDismiss = { viewing = null },
+        )
+    }
+}
+
+@Composable
+private fun NasPhotoViewerDialog(
+    file: RemoteFile,
+    initialPreviewPath: String?,
+    galleryUrl: String,
+    saving: Boolean,
+    progress: Float,
+    onSave: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    var previewPath by remember(file.remotePath) { mutableStateOf(initialPreviewPath) }
+    var loadError by remember(file.remotePath) { mutableStateOf("") }
+    var loadingPreview by remember(file.remotePath) { mutableStateOf(false) }
+
+    LaunchedEffect(file.remotePath) {
+        if (previewPath == null || !File(previewPath!!).isFile) {
+            loadingPreview = true
+            val res = NasBrowserController.loadPreview(context, file)
+            res.onSuccess { previewPath = it }
+            res.onFailure { loadError = it.message ?: "Could not load preview." }
+            loadingPreview = false
+        }
+    }
+
+    val bmp by loadBitmapState(previewPath)
+    val whenText = remember(file.mtimeEpochSec) {
+        if (file.mtimeEpochSec > 0) Instant.ofEpochSecond(file.mtimeEpochSec).atZone(ZoneId.systemDefault()).format(DATE_FMT) else ""
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0xFF0B0D12))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Top bar
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        file.filename,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        listOf(file.formatBadge, formatSize(file.sizeBytes), whenText).filter { it.isNotEmpty() }.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFB0B8C5),
+                        maxLines = 1,
+                    )
+                }
+                if (galleryUrl.isNotBlank()) {
+                    TextButton(
+                        onClick = {
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(galleryUrl.trim()))) }
+                        },
+                    ) {
+                        Text("Immich", color = Color(0xFF6BB5FF), maxLines = 1)
+                    }
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+                }
+            }
+
+            // Image viewport
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    bmp != null -> {
+                        Image(
+                            bitmap = bmp!!,
+                            contentDescription = file.filename,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Fit,
+                        )
+                    }
+                    loadingPreview -> {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            CircularProgressIndicator(color = Color.White)
+                            Text(
+                                if (file.isRaw) "Fetching RAW & extracting 24 MP preview…" else "Loading from NAS…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFFB0B8C5),
+                            )
+                            if (progress > 0f) {
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier.fillMaxWidth(0.6f),
+                                )
+                            }
+                        }
+                    }
+                    loadError.isNotEmpty() -> {
+                        Text(
+                            loadError,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color(0xFFB0B8C5),
+                            modifier = Modifier.padding(24.dp),
+                        )
+                    }
+                }
+            }
+
+            // Bottom action buttons
+            if (file.extLower == "cr3") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onSave(true) },
+                        enabled = !saving,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                    ) {
+                        Text("Save JPEG", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onSave(false) },
+                        enabled = !saving,
+                        modifier = Modifier.weight(1f).height(46.dp),
+                    ) {
+                        Text("Save RAW", color = Color.White, maxLines = 1)
+                    }
+                }
+            } else {
+                Button(
+                    onClick = { onSave(false) },
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                ) {
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text(" Save to phone", maxLines = 1)
                 }
             }
         }

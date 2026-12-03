@@ -7,22 +7,24 @@ An open, lightweight Android app (Kotlin + Jetpack Compose) replacing Canon Came
 - **Always-on BLE GPS Geotagging & Remote Shutter**
   - Automatic background reconnect when the camera wakes up (Android Companion Device Manager + foreground service).
   - Configurable GPS interval (`5 / 10 / 30 / 60 s`), precision mode, and haptic reconnect buzz.
-  - Persistent bottom-bar remote shutter button and home-screen widget.
+  - One-tap remote shutter tile on the Home dashboard and home-screen widget.
 - **Zero-Tap 5 GHz Wi-Fi Handoff (Plus From-Scratch Pairing & Direct Wi-Fi)**
   - Automatically retrieves the camera's 5 GHz WPA3/WPA2 Wi-Fi credentials over BLE and joins with zero typing or prompts after first approval.
   - Supports **from-scratch BLE pairing** matching Camera Connect's exact GATT sequence, as well as **direct Wi-Fi** (SSID + password or IP) with no Bluetooth required.
   - Unified [CameraWifiHub](app/src/main/java/com/naryzach/camlink/eos/CameraWifiHub.kt) shares one PTP/IP session across Live View, Photos, and Auto-Backup—switching between Photos and Live View is instant (`0 ms`).
-- **Live View, Clock Sync & Shooting Settings**
-  - Auto-starts Live View with 1×/5×/10× zoom, remote shutter, automatic camera clock sync, and Simple/Advanced settings (ISO, Aperture, Shutter speed, EV compensation, White balance, Drive mode, Metering mode, AF area, Electronic level).
-- **Photos Browser & Fast 5 GHz Downloads**
-  - Three views: **On camera**, **On phone**, and **Backed up**.
+- **Live View, Tap-to-Focus & Pro Studio Controls**
+  - Persistent center bottom-bar **Live View** button accessible from every tab.
+  - Auto-starts Live View with tap-to-focus (animated reticle), live 256-bin histogram, rule-of-thirds grid, 1×/5×/10× zoom, double-ring shutter dock, automatic camera clock sync, and 4-tab Pro control deck (Exposure, Focus + manual focus pad, Color, Camera).
+- **Photos Browser, NAS Viewer & Fast 5 GHz Downloads**
+  - Three views: **Camera**, **Phone**, and **NAS**.
   - Dual memory card support (`SD1` / `SD2`), single-call bulk listing (5,200+ files in ~2.8 s), lazy thumbnails, and ~74 Mbps chunked downloads.
   - Download RAW (`.CR3`) files as **full-resolution JPEG** (extracted directly from the `.CR3` container in ~17 ms with EXIF + GPS preserved), **original RAW (`.CR3`)**, or **JPEG + RAW**.
+  - Browse, view full-screen previews (including `.CR3` RAW extraction), and re-download photos straight from your SFTP/NAS folder—plus 1-tap launch into an optional web gallery (such as **Immich**).
 - **Full-Quality SFTP Auto-Backup**
   - Generic SFTP backup to any SSH server (NAS, Proxmox, Linux, Windows OpenSSH) over Tailscale, home Wi-Fi, or cellular.
   - **Auto-backup while shooting:** Watches live `ObjectAdded` events from the camera, pulls untouched full-quality originals (`.CR3` / `.JPG` / `.HIF` / `.MP4`), uploads over your active internet/VPN network (or queues via WorkManager for Wi-Fi), and cleans up temporary staging copies after verified upload.
-  - **Back up entire card:** One-tap catch-up for all un-backed-up originals across the camera's SD cards.
-  - Android Keystore AES-256-GCM credential encryption, Password or SSH private key auth, TOFU SHA-256 host-key pinning, and atomic `.part` → final uploads.
+  - **Back up entire card:** One-tap catch-up for all un-backed-up originals across the camera's SD cards (with remote NAS deduplication so files already on the NAS are never re-uploaded).
+  - Android Keystore AES-256-GCM credential encryption, Password or SSH private key auth (with 1-tap key file import), TOFU SHA-256 host-key pinning, and atomic `.part` → final uploads.
 
 ## Protocol & Reverse-Engineering Documentation
 

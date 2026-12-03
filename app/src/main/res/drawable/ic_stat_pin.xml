@@ -1,11 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Clean 24dp status-bar notification icon: camera + wireless signal arc -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
+        android:fillColor="#00000000"
+        android:pathData="M16.5,4.2 A4.5,4.5 0 0,1 20.5,8.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.7" />
+    <path
         android:fillColor="#FFFFFFFF"
         android:fillType="evenOdd"
-        android:pathData="M12,2 C8.1,2 5,5.1 5,9 C5,14.2 12,22 12,22 C12,22 19,14.2 19,9 C19,5.1 15.9,2 12,2 Z M9.5,9 a2.5,2.5 0 1,0 5,0 a2.5,2.5 0 1,0 -5,0 Z" />
+        android:pathData="M4.5,8 H8.2 L9.5,6 H14.5 L15.8,8 H19.5 C20.9,8 22,9.1 22,10.5 V18.5 C22,19.9 20.9,21 19.5,21 H4.5 C3.1,21 2,19.9 2,18.5 V10.5 C2,9.1 3.1,8 4.5,8 Z M12,14.5 m-4,0 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,14.5 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
 </vector>

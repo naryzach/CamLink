@@ -109,11 +109,24 @@ object AutoBackupController {
         CameraWifiHub.acquire(app, CameraWifiHub.Consumer.AutoBackup)
         CameraWifiHub.enqueue { cam ->
             try {
+                // Also inspect the NAS folder (if reachable) so reinstalls never re-upload files already on the NAS
+                val cfg = SyncPrefs.current
+                val remoteNames: Set<String> = runCatching {
+                    val sf = com.naryzach.camlink.eos.EosConnector.findInternetSocketFactory(app, wifiOnly = false)
+                    when (val listed = SftpClient.listFiles(cfg, socketFactory = sf)) {
+                        is SftpClient.ListResult.Ok -> listed.files.map { it.filename.lowercase() }.toSet()
+                        else -> emptySet()
+                    }
+                }.getOrDefault(emptySet())
+
                 val storages = cam.listStorages()
                 val allItems = storages.flatMap { s -> cam.listMedia(s.id) }
-                val missing = allItems.filter { !PhotoStore.isFullQualityTracked(it.filename) }
+                val missing = allItems.filter { item ->
+                    !PhotoStore.isFullQualityTracked(item.filename) &&
+                        item.filename.lowercase() !in remoteNames
+                }
                 if (missing.isEmpty()) {
-                    _ui.update { it.copy(pulling = false, statusMessage = "Everything on the camera (${allItems.size} files) is already queued or backed up.") }
+                    _ui.update { it.copy(pulling = false, statusMessage = "Everything on the camera (${allItems.size} files) is already on your NAS or queued.") }
                     return@enqueue
                 }
                 LinkBus.log("autobackup: full-card backup starting (${missing.size} of ${allItems.size} files)")

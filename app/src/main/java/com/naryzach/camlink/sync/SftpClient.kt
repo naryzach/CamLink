@@ -6,11 +6,14 @@ import com.jcraft.jsch.Session
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import com.jcraft.jsch.SftpProgressMonitor
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.Socket
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Locale
 import java.util.Properties
 import javax.net.SocketFactory
 
@@ -24,9 +27,11 @@ data class SftpConfig(
     val password: String = "",
     val privateKeyPem: String = "",
     val keyPassphrase: String = "",
-    val remoteDir: String = "/photos/camlink",
+    val remoteDir: String = "/photos",
     /** Pinned SHA-256 host key fingerprint (`SHA256:...`), or empty before first verified connection (TOFU). */
     val hostFingerprint: String = "",
+    /** Optional web gallery URL (e.g. Immich at http://nas.local:2283) for 1-tap viewing. */
+    val galleryUrl: String = "",
     val autoSync: Boolean = false,
     val wifiOnly: Boolean = true,
     /** When enabled, pulls every photo in untouched full quality as you shoot and backs it up via SFTP. */
@@ -37,9 +42,39 @@ data class SftpConfig(
             (if (authMode == SftpAuthMode.Password) password.isNotEmpty() else privateKeyPem.isNotBlank())
 }
 
+/** One media file present on the remote SFTP/NAS server. */
+data class RemoteFile(
+    val filename: String,
+    val remotePath: String,
+    val sizeBytes: Long,
+    val mtimeEpochSec: Long,
+) {
+    val extLower: String get() = filename.substringAfterLast('.', "").lowercase(Locale.US)
+    val isRaw: Boolean get() = extLower in setOf("cr3", "cr2", "dng", "arw", "nef", "raf")
+    val isJpeg: Boolean get() = extLower in setOf("jpg", "jpeg")
+    val isHeif: Boolean get() = extLower in setOf("hif", "heif", "heic")
+    val isVideo: Boolean get() = extLower in setOf("mp4", "mov", "mkv")
+    val formatBadge: String
+        get() = when {
+            isRaw -> "RAW"
+            isJpeg -> "JPG"
+            isHeif -> "HEIF"
+            isVideo -> "VID"
+            else -> extLower.uppercase(Locale.US).ifEmpty { "FILE" }
+        }
+    val mimeType: String
+        get() = when {
+            isJpeg -> "image/jpeg"
+            isHeif -> "image/heif"
+            isVideo -> "video/mp4"
+            else -> "application/octet-stream"
+        }
+}
+
 /**
  * Pure-JVM SFTP client using JSch (mwiede fork) with TOFU SHA-256 host key pinning,
- * recursive remote directory creation, and atomic `.part` -> final rename uploads.
+ * recursive remote directory creation, atomic `.part` -> final rename uploads,
+ * and remote directory listing + downloads for browsing NAS backups in-app.
  */
 object SftpClient {
     private const val CONNECT_TIMEOUT_MS = 12_000
@@ -54,6 +89,16 @@ object SftpClient {
         data class Failed(val reason: String) : UploadResult
     }
 
+    sealed interface ListResult {
+        data class Ok(val fingerprint: String, val remoteDir: String, val files: List<RemoteFile>) : ListResult
+        data class Failed(val reason: String) : ListResult
+    }
+
+    sealed interface DownloadResult {
+        data class Ok(val file: File, val fingerprint: String) : DownloadResult
+        data class Failed(val reason: String) : DownloadResult
+    }
+
     fun testConnection(config: SftpConfig, socketFactory: SocketFactory? = null): TestResult {
         if (!config.isConfigured) return TestResult.Failed("Fill in host, username, and password or SSH key first.")
         return try {
@@ -62,13 +107,85 @@ object SftpClient {
                 ensureDir(sftp, dir)
                 val entries = sftp.ls(dir)
                 val count = entries.count { e ->
-                    val name = (e as? ChannelSftp.LsEntry)?.filename ?: ""
-                    name != "." && name != ".." && !name.startsWith(".")
+                    val entry = e as? ChannelSftp.LsEntry
+                    val name = entry?.filename ?: ""
+                    name != "." && name != ".." && !name.startsWith(".") && entry?.attrs?.isDir == false
                 }
                 TestResult.Ok(fingerprint, dir, count)
             }
         } catch (e: Exception) {
             TestResult.Failed(friendlyError(e))
+        }
+    }
+
+    /** Lists all non-hidden regular files in [SftpConfig.remoteDir], newest first. */
+    fun listFiles(config: SftpConfig, socketFactory: SocketFactory? = null): ListResult {
+        if (!config.isConfigured) return ListResult.Failed("SFTP server is not configured.")
+        return try {
+            withSftp(config, socketFactory) { sftp, fingerprint ->
+                val dir = normalizeRemoteDir(config.remoteDir)
+                ensureDir(sftp, dir)
+                val out = mutableListOf<RemoteFile>()
+                for (raw in sftp.ls(dir)) {
+                    val entry = raw as? ChannelSftp.LsEntry ?: continue
+                    val name = entry.filename ?: continue
+                    if (name == "." || name == ".." || name.startsWith(".") || name.endsWith(".part")) continue
+                    val attrs = entry.attrs ?: continue
+                    if (attrs.isDir) continue
+                    val fullPath = if (dir == "/") "/$name" else "$dir/$name"
+                    out += RemoteFile(
+                        filename = name,
+                        remotePath = fullPath,
+                        sizeBytes = attrs.size,
+                        mtimeEpochSec = attrs.mTime.toLong(),
+                    )
+                }
+                out.sortWith(compareByDescending<RemoteFile> { it.mtimeEpochSec }.thenByDescending { it.filename })
+                ListResult.Ok(fingerprint, dir, out)
+            }
+        } catch (e: Exception) {
+            ListResult.Failed(friendlyError(e))
+        }
+    }
+
+    /** Downloads [remotePath] atomically into [destFile] with optional progress updates. */
+    fun downloadFile(
+        config: SftpConfig,
+        remotePath: String,
+        destFile: File,
+        socketFactory: SocketFactory? = null,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): DownloadResult {
+        if (!config.isConfigured) return DownloadResult.Failed("SFTP server is not configured.")
+        destFile.parentFile?.mkdirs()
+        val tmp = File(destFile.parentFile, ".${destFile.name}.dl")
+        return try {
+            withSftp(config, socketFactory) { sftp, fingerprint ->
+                val total = runCatching { sftp.stat(remotePath).size }.getOrDefault(0L)
+                var received = 0L
+                val monitor = object : SftpProgressMonitor {
+                    override fun init(op: Int, src: String?, dest: String?, max: Long) =
+                        onProgress(0L, if (max > 0) max else total)
+                    override fun count(count: Long): Boolean {
+                        received += count
+                        onProgress(received, total)
+                        return true
+                    }
+                    override fun end() = onProgress(total.coerceAtLeast(received), total.coerceAtLeast(received))
+                }
+                FileOutputStream(tmp).use { out ->
+                    sftp.get(remotePath, out, monitor)
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!tmp.renameTo(destFile)) {
+                    tmp.copyTo(destFile, overwrite = true)
+                    tmp.delete()
+                }
+                DownloadResult.Ok(destFile, fingerprint)
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            DownloadResult.Failed(friendlyError(e))
         }
     }
 

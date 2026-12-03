@@ -100,4 +100,37 @@ class SftpClientTest {
         assertTrue(res is SftpClient.TestResult.Failed)
         assertTrue((res as SftpClient.TestResult.Failed).reason.contains("Authentication failed", ignoreCase = true))
     }
+
+    @Test
+    fun `listFiles skips hidden files, part files, and subdirs and sorts newest first`() {
+        val dir = File(rootDir, "photos/r6ii").apply { mkdirs() }
+        val older = File(dir, "IMG_0001.CR3").apply { writeBytes(ByteArray(2048) { 1 }); setLastModified(1_700_000_000_000L) }
+        val newer = File(dir, "IMG_0002.JPG").apply { writeBytes(ByteArray(1024) { 2 }); setLastModified(1_700_010_000_000L) }
+        File(dir, ".hidden.jpg").writeBytes(ByteArray(100))
+        File(dir, "IMG_0003.CR3.part").writeBytes(ByteArray(100))
+        File(dir, "subdir").mkdirs()
+
+        val res = SftpClient.listFiles(baseConfig())
+        assertTrue("expected Ok, got $res", res is SftpClient.ListResult.Ok)
+        val files = (res as SftpClient.ListResult.Ok).files
+        assertEquals(listOf(newer.name, older.name), files.map { it.filename })
+        assertEquals("JPG", files[0].formatBadge)
+        assertEquals("RAW", files[1].formatBadge)
+        assertEquals(2048L, files[1].sizeBytes)
+    }
+
+    @Test
+    fun `downloadFile fetches exact bytes and reports progress`() {
+        val payload = ByteArray(96_000) { (it * 17 + 3).toByte() }
+        val upload = SftpClient.uploadStream(baseConfig(), "TEST_RAW.CR3", ByteArrayInputStream(payload), payload.size.toLong())
+        assertTrue(upload is SftpClient.UploadResult.Ok)
+        val remotePath = (upload as SftpClient.UploadResult.Ok).remotePath
+
+        val dest = File(rootDir, "local_dl/TEST_RAW.CR3")
+        var maxDone = 0L
+        val dl = SftpClient.downloadFile(baseConfig(), remotePath, dest) { done, _ -> if (done > maxDone) maxDone = done }
+        assertTrue("expected Ok, got $dl", dl is SftpClient.DownloadResult.Ok)
+        assertArrayEquals(payload, dest.readBytes())
+        assertEquals(payload.size.toLong(), maxDone)
+    }
 }

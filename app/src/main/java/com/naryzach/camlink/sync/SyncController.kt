@@ -62,6 +62,7 @@ object SyncController {
                     val msg = "Connected! Folder ${res.remoteDir} ready (${res.fileCount} files). Host key pinned."
                     LinkBus.log("sync: $msg")
                     _ui.update { it.copy(testing = false, statusMessage = msg, isError = false) }
+                    NasBrowserController.refresh(app)
                 }
                 is SftpClient.TestResult.Failed -> {
                     LinkBus.log("sync test failed: ${res.reason}")
@@ -200,6 +201,7 @@ object SyncController {
             else -> "Backed up $uploaded, failed $failed ($lastError)"
         }
         SyncPrefs.recordSyncResult(app, summary)
+        if (uploaded > 0) NasBrowserController.refresh(app)
         _ui.value = SyncUiState(
             running = false,
             doneCount = uploaded,

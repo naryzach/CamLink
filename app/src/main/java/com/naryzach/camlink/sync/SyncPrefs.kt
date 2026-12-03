@@ -63,8 +63,9 @@ object SyncPrefs {
             putString("password_enc", encrypt(config.password))
             putString("key_enc", encrypt(config.privateKeyPem))
             putString("key_pass_enc", encrypt(config.keyPassphrase))
-            putString("remote_dir", config.remoteDir.trim().ifEmpty { "/photos/camlink" })
+            putString("remote_dir", config.remoteDir.trim().ifEmpty { "/photos" })
             putString("host_fp", config.hostFingerprint.trim())
+            putString("gallery_url", config.galleryUrl.trim())
             putBoolean("auto_sync", config.autoSync)
             putBoolean("wifi_only", config.wifiOnly)
             putBoolean("auto_backup_shooting", config.autoBackupWhileShooting)
@@ -95,8 +96,9 @@ object SyncPrefs {
         password = decrypt(prefs.getString("password_enc", "") ?: ""),
         privateKeyPem = decrypt(prefs.getString("key_enc", "") ?: ""),
         keyPassphrase = decrypt(prefs.getString("key_pass_enc", "") ?: ""),
-        remoteDir = prefs.getString("remote_dir", "/photos/camlink") ?: "/photos/camlink",
+        remoteDir = prefs.getString("remote_dir", "/photos") ?: "/photos",
         hostFingerprint = prefs.getString("host_fp", "") ?: "",
+        galleryUrl = prefs.getString("gallery_url", "") ?: "",
         autoSync = prefs.getBoolean("auto_sync", false),
         wifiOnly = prefs.getBoolean("wifi_only", true),
         autoBackupWhileShooting = prefs.getBoolean("auto_backup_shooting", false),

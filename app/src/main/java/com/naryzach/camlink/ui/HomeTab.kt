@@ -16,8 +16,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -66,7 +66,7 @@ import kotlinx.coroutines.delay
 fun HomeTab(
     p: PermissionActions,
     onOpenSettings: () -> Unit,
-    onOpenLive: () -> Unit,
+    onTakePhoto: () -> Unit,
     onOpenPhotos: () -> Unit,
     onOpenSync: () -> Unit,
 ) {
@@ -80,6 +80,7 @@ fun HomeTab(
     val now = rememberNow()
 
     val wifiActive = wifiHub.phase == CameraWifiHub.PhaseState.Connected
+    val shutterReady = status.connected && !settings.paused
     val backedUpCount = remember(savedPhotos) { savedPhotos.count { it.isBackedUp } }
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -108,14 +109,18 @@ fun HomeTab(
         // Hero camera & GPS status card
         StatusCard(settings, status.phase, status.detail, status.lastSent, status.sentCount, now)
 
-        // Two-column quick actions: Live View & Photos
+        // Two-column quick actions: Remote Shutter & Photos
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             ActionTile(
-                icon = Icons.Filled.Videocam,
-                title = "Live View",
-                subtitle = if (wifiActive) "Ready instantly" else "Monitor & controls",
-                highlighted = true,
-                onClick = onOpenLive,
+                icon = Icons.Filled.PhotoCamera,
+                title = "Shutter",
+                subtitle = when {
+                    shutterReady -> "Tap to take photo"
+                    settings.paused -> "Paused"
+                    else -> "Waiting for camera"
+                },
+                highlighted = shutterReady,
+                onClick = onTakePhoto,
                 modifier = Modifier.weight(1f),
             )
             ActionTile(

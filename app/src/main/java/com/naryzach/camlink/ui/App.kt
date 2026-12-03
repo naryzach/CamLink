@@ -20,9 +20,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -54,7 +54,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     Settings("Settings", Icons.Filled.Settings),
 }
 
-/** The whole app: four tabs and, in the middle of the bar, the shutter button that works from every tab. */
+/** The whole app: four tabs and, in the middle of the bar, the Live View button accessible from every tab. */
 @Composable
 fun CamLinkRoot() {
     val p = rememberPermissionActions()
@@ -65,26 +65,37 @@ fun CamLinkRoot() {
     val haptics = LocalHapticFeedback.current
     var liveOpen by rememberSaveable { mutableStateOf(false) }
 
+    val triggerShutter: () -> Unit = {
+        when {
+            settings.camera == null -> Toast.makeText(context, "Pair a camera first", Toast.LENGTH_SHORT).show()
+            settings.paused -> Toast.makeText(context, "CamLink is paused. Resume on the Home tab.", Toast.LENGTH_SHORT).show()
+            !status.connected -> Toast.makeText(context, "Camera not connected", Toast.LENGTH_SHORT).show()
+            else -> {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                LinkBus.send(CameraCommand.TakePhoto)
+            }
+        }
+    }
+
     if (liveOpen) {
         LiveScreen(onClose = { liveOpen = false })
         return
     }
+
+    val liveReady = settings.camera != null || settings.wifiSsid.isNotBlank() || settings.cameraIp.isNotBlank()
 
     Scaffold(
         bottomBar = {
             BottomBar(
                 selected = tab,
                 onSelect = { tab = it },
-                shutterReady = status.connected && !settings.paused,
-                onShutter = {
-                    when {
-                        settings.camera == null -> Toast.makeText(context, "Pair a camera first", Toast.LENGTH_SHORT).show()
-                        settings.paused -> Toast.makeText(context, "CamLink is paused. Resume on the Home tab.", Toast.LENGTH_SHORT).show()
-                        !status.connected -> Toast.makeText(context, "Camera not connected", Toast.LENGTH_SHORT).show()
-                        else -> {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            LinkBus.send(CameraCommand.TakePhoto)
-                        }
+                liveReady = liveReady,
+                onOpenLive = {
+                    if (!liveReady) {
+                        Toast.makeText(context, "Pair a camera or configure Wi-Fi in Settings first", Toast.LENGTH_SHORT).show()
+                    } else {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        liveOpen = true
                     }
                 },
             )
@@ -101,7 +112,7 @@ fun CamLinkRoot() {
                     HomeTab(
                         p = p,
                         onOpenSettings = { tab = Tab.Settings },
-                        onOpenLive = { liveOpen = true },
+                        onTakePhoto = triggerShutter,
                         onOpenPhotos = { tab = Tab.Photos },
                         onOpenSync = { tab = Tab.Sync },
                     )
@@ -119,18 +130,18 @@ fun CamLinkRoot() {
 }
 
 private val BAR_HEIGHT = 64.dp
-private val SHUTTER_SIZE = 68.dp
+private val MAIN_BUTTON_SIZE = 68.dp
 private val OVERHANG = 26.dp
 
 @Composable
-private fun BottomBar(selected: Tab, onSelect: (Tab) -> Unit, shutterReady: Boolean, onShutter: () -> Unit) {
-    // The box is as tall as the bar plus the part of the shutter circle that rises above it, so the whole circle can be tapped
+private fun BottomBar(selected: Tab, onSelect: (Tab) -> Unit, liveReady: Boolean, onOpenLive: () -> Unit) {
+    // The box is as tall as the bar plus the part of the Live View circle that rises above it, so the whole circle can be tapped
     Box(Modifier.fillMaxWidth().height(BAR_HEIGHT + OVERHANG).navigationBarsPadding()) {
         Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(BAR_HEIGHT), tonalElevation = 3.dp, shadowElevation = 4.dp) {
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 BarItem(Tab.Home, selected, onSelect, Modifier.weight(1f))
                 BarItem(Tab.Photos, selected, onSelect, Modifier.weight(1f))
-                Box(Modifier.weight(1f)) // room for the shutter button
+                Box(Modifier.weight(1f)) // room for the center Live View button
                 BarItem(Tab.Sync, selected, onSelect, Modifier.weight(1f))
                 BarItem(Tab.Settings, selected, onSelect, Modifier.weight(1f))
             }
@@ -138,18 +149,18 @@ private fun BottomBar(selected: Tab, onSelect: (Tab) -> Unit, shutterReady: Bool
         Box(
             Modifier
                 .align(Alignment.TopCenter)
-                .size(SHUTTER_SIZE)
+                .size(MAIN_BUTTON_SIZE)
                 .shadow(8.dp, CircleShape)
                 .clip(CircleShape)
-                .background(if (shutterReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
-                .clickable(onClick = onShutter),
+                .background(if (liveReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest)
+                .clickable(onClick = onOpenLive),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
-                Icons.Filled.PhotoCamera,
-                contentDescription = "Take photo",
+                Icons.Filled.Videocam,
+                contentDescription = "Live View",
                 modifier = Modifier.size(34.dp),
-                tint = if (shutterReady) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (liveReady) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

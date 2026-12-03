@@ -1,12 +1,67 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- a map pin with a camera lens cut out of it -->
+<!-- Modern CamLink icon: mirrorless camera body, L-ring lens, and wireless link arcs -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Wireless signal arcs radiating from top-right of camera -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M68.5,31.5 A11,11 0 0,1 78.5,41.5"
+        android:strokeColor="#FF7A3D"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M71.5,24.5 A18,18 0 0,1 85.5,38.5"
+        android:strokeColor="#FFA06B"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
+
+    <!-- Subtle shutter button bump on top-left shoulder -->
     <path
         android:fillColor="#FF7A3D"
-        android:fillType="evenOdd"
-        android:pathData="M54,22 C43,22 35,30.5 35,41 C35,55 54,84 54,84 C54,84 73,55 73,41 C73,30.5 65,22 54,22 Z M45,41 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0 Z" />
+        android:pathData="M31,41.5 h7 a1.5,1.5 0 0,1 1.5,1.5 v2 h-10 v-2 a1.5,1.5 0 0,1 1.5,-1.5 Z" />
+
+    <!-- Mirrorless camera body with centered EVF hump -->
+    <path
+        android:fillColor="#F4F6FA"
+        android:pathData="M30,44 H42 L45.5,38.5 C46.4,37.2 47.7,36.5 49.2,36.5 H58.8 C60.3,36.5 61.6,37.2 62.5,38.5 L66,44 H78 C81.3,44 84,46.7 84,50 V73 C84,76.3 81.3,79 78,79 H30 C26.7,79 24,76.3 24,73 V50 C24,46.7 26.7,44 30,44 Z" />
+
+    <!-- Outer matte lens barrel -->
+    <path
+        android:fillColor="#161C28"
+        android:pathData="M54,61.5 m-15.5,0 a15.5,15.5 0 1,0 31,0 a15.5,15.5 0 1,0 -31,0" />
+
+    <!-- Signature warm-red / coral L-series lens ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,61.5 m-12.5,0 a12.5,12.5 0 1,0 25,0 a12.5,12.5 0 1,0 -25,0"
+        android:strokeColor="#FF5A36"
+        android:strokeWidth="2.0" />
+
+    <!-- Inner optical glass element -->
+    <path
+        android:fillColor="#22314A"
+        android:pathData="M54,61.5 m-9.2,0 a9.2,9.2 0 1,0 18.4,0 a9.2,9.2 0 1,0 -18.4,0" />
+
+    <!-- Deep aperture pupil -->
+    <path
+        android:fillColor="#0D1422"
+        android:pathData="M54,61.5 m-5.2,0 a5.2,5.2 0 1,0 10.4,0 a5.2,5.2 0 1,0 -10.4,0" />
+
+    <!-- Crisp optical glass glint highlights -->
+    <path
+        android:fillColor="#B3E5FC"
+        android:pathData="M50.2,57.8 m-2.3,0 a2.3,2.3 0 1,0 4.6,0 a2.3,2.3 0 1,0 -4.6,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M57.6,65.2 m-1.1,0 a1.1,1.1 0 1,0 2.2,0 a1.1,1.1 0 1,0 -2.2,0" />
+
+    <!-- Tiny REC / link LED dot on camera body -->
+    <path
+        android:fillColor="#FF5A36"
+        android:pathData="M75.5,51.5 m-2,0 a2,2 0 1,0 4,0 a2,2 0 1,0 -4,0" />
 </vector>

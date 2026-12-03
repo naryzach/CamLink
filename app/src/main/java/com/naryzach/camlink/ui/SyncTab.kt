@@ -1,5 +1,9 @@
 package com.naryzach.camlink.ui
 
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -7,13 +11,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -68,7 +77,23 @@ fun SyncTab() {
     var privateKey by remember { mutableStateOf(savedConfig.privateKeyPem) }
     var keyPassphrase by remember { mutableStateOf(savedConfig.keyPassphrase) }
     var remoteDir by remember { mutableStateOf(savedConfig.remoteDir) }
+    var galleryUrl by remember { mutableStateOf(savedConfig.galleryUrl) }
     var savedBanner by remember { mutableStateOf("") }
+
+    val keyFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val loaded = runCatching {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            }.getOrNull()?.trim()
+            if (!loaded.isNullOrEmpty() && loaded.contains("PRIVATE KEY")) {
+                privateKey = loaded
+                authMode = SftpAuthMode.PrivateKey
+                savedBanner = "SSH private key loaded — tap Test or Save."
+            } else {
+                savedBanner = "Selected file doesn't look like a PEM/OpenSSH private key."
+            }
+        }
+    }
 
     LaunchedEffect(savedConfig.hostFingerprint) {
         if (host.isEmpty() && savedConfig.host.isNotEmpty()) host = savedConfig.host
@@ -82,7 +107,8 @@ fun SyncTab() {
         password = password,
         privateKeyPem = privateKey,
         keyPassphrase = keyPassphrase,
-        remoteDir = remoteDir.trim().ifEmpty { "/photos/camlink" },
+        remoteDir = remoteDir.trim().ifEmpty { "/photos" },
+        galleryUrl = galleryUrl.trim(),
     )
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -133,6 +159,19 @@ fun SyncTab() {
                     modifier = Modifier.fillMaxWidth().height(46.dp),
                 ) {
                     Text(if (pendingCount > 0) "Upload $pendingCount queued file(s)" else "All caught up", maxLines = 1)
+                }
+                if (savedConfig.galleryUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(savedConfig.galleryUrl.trim())))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) {
+                        Icon(Icons.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(" Open web gallery (Immich)", maxLines = 1)
+                    }
                 }
             }
         }
@@ -225,11 +264,21 @@ fun SyncTab() {
                     modifier = Modifier.fillMaxWidth(),
                 )
             } else {
+                OutlinedButton(
+                    onClick = { keyFilePicker.launch(arrayOf("*/*")) },
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                ) {
+                    Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(
+                        if (privateKey.isBlank()) " Import SSH key file" else " Replace SSH key file",
+                        maxLines = 1,
+                    )
+                }
                 OutlinedTextField(
                     value = privateKey,
                     onValueChange = { privateKey = it; savedBanner = "" },
                     label = { Text("Private key (PEM / OpenSSH)") },
-                    placeholder = { Text("-----BEGIN OPENSSH PRIVATE KEY-----") },
+                    placeholder = { Text("-----BEGIN EC PRIVATE KEY-----") },
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -246,8 +295,17 @@ fun SyncTab() {
                 value = remoteDir,
                 onValueChange = { remoteDir = it; savedBanner = "" },
                 label = { Text("Remote folder") },
-                placeholder = { Text("/mnt/photos/camlink") },
+                placeholder = { Text("/photos") },
                 singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = galleryUrl,
+                onValueChange = { galleryUrl = it; savedBanner = "" },
+                label = { Text("Web gallery URL (optional, e.g. Immich)") },
+                placeholder = { Text("http://nas.local:2283") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
