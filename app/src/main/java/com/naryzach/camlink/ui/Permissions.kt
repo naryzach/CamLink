@@ -30,7 +30,7 @@ data class PermState(
             fun granted(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
             val power = context.getSystemService(PowerManager::class.java)
             return PermState(
-                nearby = granted(Manifest.permission.BLUETOOTH_CONNECT),
+                nearby = granted(Manifest.permission.BLUETOOTH_CONNECT) && granted(Manifest.permission.BLUETOOTH_SCAN),
                 location = granted(Manifest.permission.ACCESS_FINE_LOCATION),
                 background = granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
                 notifications = granted(Manifest.permission.POST_NOTIFICATIONS),

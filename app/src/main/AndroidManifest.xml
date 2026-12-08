@@ -10,8 +10,12 @@
         android:name="android.software.companion_device_setup"
         android:required="true" />
 
-    <!-- talk to the camera over Bluetooth LE (the system companion-device picker does the scanning) -->
+    <!-- talk to the camera over Bluetooth LE (the system companion-device picker does the scanning for pairing) -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- listen to the paired camera's advertisement, which says whether it is awake; never used to work out where the phone is -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
 
     <!-- the phone's position, including with the screen off and the phone in a pocket -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

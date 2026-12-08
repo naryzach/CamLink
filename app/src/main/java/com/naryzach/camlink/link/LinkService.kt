@@ -22,6 +22,11 @@ import androidx.core.content.ContextCompat
 import com.naryzach.camlink.ble.AndroidGatt
 import com.naryzach.camlink.ble.BondHelper
 import com.naryzach.camlink.ble.bluetoothEnabled
+import kotlinx.coroutines.flow.mapNotNull
+import com.naryzach.camlink.data.Hex
+import com.naryzach.camlink.canon.CameraPower
+import com.naryzach.camlink.canon.CameraAdvert
+import com.naryzach.camlink.ble.cameraAdvertisements
 import com.naryzach.camlink.canon.CanonSession
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.SavedCamera
@@ -39,14 +44,17 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.min
 
 /**
@@ -62,6 +70,10 @@ class LinkService : Service() {
     /** The phone's connection to the camera's own Wi-Fi network while the live view or a transfer needs it. */
     private var cameraNetwork: CameraNetwork? = null
     private val wifiMutex = Mutex()
+
+    /** The Bluetooth session of the link that is up, if one is. */
+    @Volatile
+    private var currentSession: CanonSession? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -351,6 +363,11 @@ class LinkService : Service() {
         super.onCreate()
         notifier = LinkNotification(this)
         feed = LocationFeed(this)
+        // Letting go of the camera's Wi-Fi has to work without a Bluetooth link too: it may have dropped or been paused in the meantime.
+        // Left to the link, the request was lost and the next live view or transfer reused the dead network.
+        scope.launch {
+            LinkBus.commands.collect { if (it == CameraCommand.ReleaseWifi) launch { releaseCameraWifi(currentSession) } }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -367,7 +384,11 @@ class LinkService : Service() {
         }
         when (intent?.action) {
             ACTION_PAUSE -> CameraPrefs.update { it.copy(paused = true) }
-            ACTION_RESUME -> CameraPrefs.update { it.copy(paused = false) }
+            ACTION_RESUME -> {
+                // also the notification's "Wake": if we are waiting for a sleeping camera, the user wants it connected anyway
+                LinkBus.wake()
+                CameraPrefs.update { it.copy(paused = false) }
+            }
             ACTION_SHOOT -> shootFromOutside()
         }
         val settings = CameraPrefs.current
@@ -382,6 +403,8 @@ class LinkService : Service() {
                     if (paused) {
                         LinkBus.setPhase(Phase.Paused)
                         notifier.update(LinkBus.status.value)
+                        // paused means off the camera altogether, its Wi-Fi included
+                        if (cameraNetwork != null) releaseCameraWifi(null)
                     } else {
                         linkLoop()
                     }
@@ -392,17 +415,64 @@ class LinkService : Service() {
         return START_STICKY
     }
 
+    /**
+     * Waits, without connecting, until the camera says it is awake or the user asks to wake it. Connecting to a sleeping camera wakes it, so
+     * reconnecting as soon as it hung up kept it from ever sleeping. Listening for its advertisement sends it nothing.
+     * [settleMs] is how long "awake" must stand before it is believed (see [whenAwake]). False = Bluetooth went off, so look again.
+     */
+    private suspend fun waitForCameraAwake(camera: SavedCamera, settleMs: Long): Boolean {
+        LinkBus.setPhase(Phase.Searching)
+        var said: CameraPower? = null
+        var unreadable = false
+        val states = applicationContext.cameraAdvertisements(camera.address) { LinkBus.log(it) }.mapNotNull { data ->
+            val power = CameraAdvert.parse(data)?.power
+            if (power == null) {
+                if (!unreadable) LinkBus.log("heard the camera but could not read its state [${Hex.encode(data)}]")
+                unreadable = true
+            } else if (power != said) {
+                said = power
+                LinkBus.log("camera says it is ${power.words} [${Hex.encode(data)}]")
+                when (power) {
+                    CameraPower.AutoPowerOff -> LinkBus.setPhase(Phase.Asleep)
+                    CameraPower.SwitchedOff -> LinkBus.setPhase(Phase.Asleep, "The camera is switched off. GPS comes back when you switch it on.")
+                    CameraPower.On -> LinkBus.setPhase(Phase.Searching)
+                }
+                notifier.update(LinkBus.status.value)
+            }
+            power
+        }
+        val why = merge(
+            states.whenAwake(settleMs).map { "the camera says it is awake" },
+            LinkBus.wakeRequests.map { "you asked for it" },
+            applicationContext.bluetoothEnabled().filter { !it }.map { null },
+        ).first()
+        if (why != null) LinkBus.log("connecting: $why")
+        return why != null
+    }
+
     /** The widget's button and anything else that wants a photo without opening the app. */
     private fun shootFromOutside() {
-        if (CameraPrefs.current.paused || !LinkBus.status.value.connected) {
-            LinkBus.log("shutter: no link to the camera")
-            buzz()
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(applicationContext, if (CameraPrefs.current.paused) "CamLink is paused" else "Camera not connected", Toast.LENGTH_SHORT).show()
+        val status = LinkBus.status.value
+        when {
+            CameraPrefs.current.paused -> noLinkForShot("CamLink is paused")
+            status.connected -> LinkBus.send(CameraCommand.TakePhoto)
+            status.phase == Phase.Asleep -> {
+                // wake the camera first, then take the shot as soon as it is ready
+                LinkBus.log("shutter: waking the camera first")
+                LinkBus.wake()
+                scope.launch {
+                    val up = withTimeoutOrNull(WAKE_FOR_SHOT_MS) { LinkBus.status.first { it.connected } }
+                    if (up != null) LinkBus.send(CameraCommand.TakePhoto) else noLinkForShot("Camera not connected")
+                }
             }
-        } else {
-            LinkBus.send(CameraCommand.TakePhoto)
+            else -> noLinkForShot("Camera not connected")
         }
+    }
+
+    private fun noLinkForShot(message: String) {
+        LinkBus.log("shutter: no link to the camera")
+        buzz()
+        Handler(Looper.getMainLooper()).post { Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show() }
     }
 
     override fun onDestroy() {
@@ -459,6 +529,7 @@ class LinkService : Service() {
     private suspend fun linkLoop() {
         var failures = 0
         var bondFailures = 0
+        var settleMs = 0L
         while (currentCoroutineContext().isActive) {
             val camera = CameraPrefs.current.camera
             if (camera == null) {
@@ -477,11 +548,23 @@ class LinkService : Service() {
                 delay(3_000)
                 continue
             }
+            // A camera being paired is waiting for us in pairing mode. A paired one is left alone until it says it is awake.
+            if (camera.paired) {
+                if (!has(Manifest.permission.BLUETOOTH_SCAN)) {
+                    LinkBus.setPhase(Phase.NeedsPermission, "Open CamLink so it can listen for whether the camera is awake.")
+                    delay(3_000)
+                    continue
+                }
+                if (!waitForCameraAwake(camera, settleMs)) continue
+            }
+            settleMs = 0L
             when (val outcome = serve(camera, adapter)) {
                 Outcome.Dropped -> {
                     failures = 0
                     bondFailures = 0
-                    delay(1_500)
+                    // usually the camera hanging up because it fell asleep
+                    settleMs = SETTLE_AFTER_HANGUP_MS
+                    if (!camera.paired) delay(1_500)
                 }
                 Outcome.BondFailed -> {
                     bondFailures++
@@ -516,13 +599,14 @@ class LinkService : Service() {
         try {
             LinkBus.setPhase(Phase.Searching)
             var up = gatt.connect(autoConnect = false, timeoutMs = DIRECT_CONNECT_MS)
-            while (!up) {
-                // asleep, switched off or out of range: let the phone listen in the background (cheap), but the moment Android reports
-                // the camera nearby (it was woken) stop waiting and connect directly, which is much faster
+            // Only a camera being paired is waited for with a pending connection: for a paired one that would wake it the next time it is
+            // heard, asleep or not. Back to listening instead.
+            while (!up && !camera.paired) {
                 LinkBus.setPhase(Phase.Waiting)
                 up = gatt.connect(autoConnect = true, timeoutMs = WAIT_SLICE_MS, interruptOn = LinkBus.nearby)
                 if (!up) up = gatt.connect(autoConnect = false, timeoutMs = DIRECT_CONNECT_MS)
             }
+            if (!up) return Outcome.CouldNotConnect
 
             LinkBus.setPhase(Phase.Connecting)
             if (!BondHelper.ensureBonded(applicationContext, device, BOND_TIMEOUT_MS)) return Outcome.BondFailed
@@ -532,6 +616,7 @@ class LinkService : Service() {
                 gatt, camera.identity(), alreadyPaired = camera.paired, log = { LinkBus.log(it) },
                 initPath = CameraPrefs.current.initPath,
             )
+            currentSession = session
             var failure: CanonSession.Failure? = null
             coroutineScope {
                 launch {
@@ -554,7 +639,7 @@ class LinkService : Service() {
                                 }
                                 command.result.complete(res)
                             }
-                            CameraCommand.ReleaseWifi -> launch { releaseCameraWifi(session) }
+                            CameraCommand.ReleaseWifi -> Unit // handled for the whole service, with or without a link
                             CameraCommand.DebugExplore -> gatt.explore()
                             is CameraCommand.DebugWifi -> launch {
                                 when (command.action) {
@@ -616,6 +701,7 @@ class LinkService : Service() {
                 CanonSession.Failure.NoConfirmation -> Outcome.NeedsRepair("The camera was not confirmed in time. Try again.")
             }
         } finally {
+            currentSession = null
             gatt.close()
         }
     }
@@ -689,6 +775,12 @@ class LinkService : Service() {
         const val ACTION_SHOOT = "com.naryzach.camlink.SHOOT"
         private const val DIRECT_CONNECT_MS = 6_000L
         private const val WAIT_SLICE_MS = 45_000L
+
+        /** How long a shot from the widget waits for a sleeping camera to wake and connect before giving up. */
+        private const val WAKE_FOR_SHOT_MS = 15_000L
+
+        /** After the camera hangs up, how long it has to keep saying "awake" before we believe it and reconnect. */
+        private const val SETTLE_AFTER_HANGUP_MS = 8_000L
 
         /** GPS that comes back after less than this is a blip (the camera hangs up and returns within seconds): no buzz. */
         private const val BUZZ_AFTER_GAP_MS = 20_000L

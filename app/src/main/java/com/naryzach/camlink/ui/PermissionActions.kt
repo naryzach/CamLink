@@ -3,6 +3,7 @@ package com.naryzach.camlink.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings as AndroidSettings
 import android.widget.Toast
@@ -10,7 +11,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,7 +33,8 @@ class PermissionActions(
     val askBattery: () -> Unit,
     val openAppSettings: () -> Unit,
     val pairCamera: () -> Unit,
-    val setKeepOn: (Boolean) -> Unit,
+    /** Starts the link again after it was turned off (from the notification, or by a failed pairing). */
+    val turnOn: () -> Unit,
 )
 
 @SuppressLint("BatteryLife")
@@ -46,14 +50,22 @@ fun rememberPermissionActions(): PermissionActions {
         perms = PermState.read(context)
     }
 
-    val nearby = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
+    val nearby = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh() }
+    // Phones set up before CamLink listened to the camera have "Nearby devices" allowed, but not the listening part of it. Android adds
+    // that part without asking the user again, once the app requests it.
+    LaunchedEffect(Unit) {
+        fun granted(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        if (granted(Manifest.permission.BLUETOOTH_CONNECT) && !granted(Manifest.permission.BLUETOOTH_SCAN)) {
+            nearby.launch(arrayOf(Manifest.permission.BLUETOOTH_SCAN))
+        }
+    }
     val location = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { refresh() }
     val background = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { refresh() }
     val battery = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh() }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { }
 
-    val askNearby = { nearby.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+    val askNearby = { nearby.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)) }
     val askLocation = { location.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)) }
     return PermissionActions(
         state = perms,
@@ -80,16 +92,12 @@ fun rememberPermissionActions(): PermissionActions {
                 )
             }
         },
-        setKeepOn = { on ->
+        turnOn = {
             when {
-                !on -> {
-                    CameraPrefs.update { it.copy(keepOn = false, paused = false) }
-                    LinkService.stop(context)
-                }
                 !perms.nearby -> askNearby()
                 !perms.location -> askLocation()
                 else -> {
-                    CameraPrefs.update { it.copy(keepOn = true) }
+                    CameraPrefs.update { it.copy(keepOn = true, paused = false) }
                     LinkService.start(context)
                 }
             }

@@ -119,6 +119,7 @@ object CameraPrefs {
             putString("camera_ip", s.cameraIp)
             putBoolean("init_path", s.initPath)
             putString("download_mode", s.downloadMode)
+            remove("idle_minutes") // from the app's own sleep timer, replaced by listening to the camera
             val camera = s.camera
             if (camera == null) {
                 remove("camera_address"); remove("camera_name"); remove("camera_association"); remove("camera_id"); remove("camera_paired")

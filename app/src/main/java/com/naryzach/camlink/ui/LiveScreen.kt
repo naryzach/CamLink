@@ -168,7 +168,7 @@ fun LiveScreen(onClose: () -> Unit) {
     LaunchedEffect(ui.phase, ui.connectMode, ui.connectingSinceMs, snoozeCount) {
         showSlowPrompt = false
         if (ui.phase == LiveController.Phase.Connecting && ui.connectMode == CameraWifiHub.ConnectMode.Auto) {
-            val waitMs = if (snoozeCount == 0) 9_000L else 20_000L
+            val waitMs = if (snoozeCount == 0) CameraWifiHub.SLOW_PROMPT_MS else CameraWifiHub.SLOW_PROMPT_AGAIN_MS
             delay(waitMs)
             showSlowPrompt = true
         }

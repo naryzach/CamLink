@@ -37,9 +37,12 @@ class LinkNotification(private val context: Context) {
         )
         val settings = CameraPrefs.current
         val camera = settings.camera?.name
-        val paused = settings.paused
+        val asleep = !settings.paused && status.phase == Phase.Asleep
+        // while the camera sleeps the button connects anyway, which is what the Resume action does
+        val paused = settings.paused || asleep
         val text = when {
-            paused -> "Paused: the camera can sleep" + (camera?.let { " · $it" } ?: "")
+            settings.paused -> "Paused" + (camera?.let { " · $it" } ?: "")
+            asleep -> status.phase.title + (camera?.let { " · $it" } ?: "")
             status.phase == Phase.Sending -> "Sending GPS to ${camera ?: "the camera"}"
             else -> status.phase.title + (camera?.let { " · $it" } ?: "")
         }
@@ -53,7 +56,16 @@ class LinkNotification(private val context: Context) {
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, if (paused) "Resume" else "Pause", serviceAction(2, if (paused) LinkService.ACTION_RESUME else LinkService.ACTION_PAUSE))
+            // camera asleep: "Wake" connects now (the same action as Resume); paused: "Resume"; otherwise "Pause"
+            .addAction(
+                0,
+                when {
+                    asleep -> "Wake"
+                    paused -> "Resume"
+                    else -> "Pause"
+                },
+                serviceAction(2, if (paused) LinkService.ACTION_RESUME else LinkService.ACTION_PAUSE),
+            )
             .addAction(0, "Turn off", serviceAction(1, LinkService.ACTION_STOP))
             .build()
     }

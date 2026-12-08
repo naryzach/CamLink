@@ -48,6 +48,10 @@ object PhotosController {
     private var appContext: Context? = null
     private var active = false
     private var loadedForSession = false
+
+    /** The user left the Photos tab while a download was running: disconnect once it has finished. */
+    @Volatile
+    private var leaveWhenDone = false
     private val thumbRequested = ConcurrentHashMap.newKeySet<Int>()
 
     private val _ui = MutableStateFlow(UiState())
@@ -83,6 +87,8 @@ object PhotosController {
                                 connectMode = hub.connectMode,
                             )
                         }
+                        // the download we were waiting for is not coming
+                        if (leaveWhenDone) disconnect()
                     }
                     CameraWifiHub.PhaseState.Connected -> {
                         if (!loadedForSession) {
@@ -168,8 +174,23 @@ object PhotosController {
         CameraWifiHub.connectOnCurrentWifi(app, CameraWifiHub.Consumer.Photos)
     }
 
+    /**
+     * The user left the Photos tab: let go of the camera so it can sleep (or finish switching off). A download that is running is finished
+     * first. Live View keeps its own hold on the connection, so it is not affected.
+     */
+    fun leave() {
+        if (!active) return
+        if (_ui.value.download != null) leaveWhenDone = true else disconnect()
+    }
+
+    /** The user is on the Photos tab (again). */
+    fun stay() {
+        leaveWhenDone = false
+    }
+
     fun disconnect() {
         active = false
+        leaveWhenDone = false
         loadedForSession = false
         thumbRequested.clear()
         CameraWifiHub.clearLowPriority()
@@ -208,6 +229,8 @@ object PhotosController {
     fun download(context: Context, items: List<CameraMediaItem>, mode: String = CameraPrefs.current.downloadMode) {
         if (items.isEmpty()) return
         val app = context.applicationContext
+        // busy from now, not from when the camera gets to it: leaving the tab in between must not drop the download
+        _ui.update { it.copy(download = DownloadProgress(items.first().filename, 1, items.size, 0L, items.first().sizeBytes), notice = "") }
         CameraWifiHub.enqueue { cam -> runDownloads(app, cam, items, mode) }
     }
 
@@ -350,6 +373,8 @@ object PhotosController {
         _ui.update { it.copy(download = null, notice = msg) }
         log("download batch done: $msg")
         if (savedCount > 0) com.naryzach.camlink.sync.SyncController.scheduleAutoSync(context)
+        // not from here: this runs on the camera session that disconnecting closes
+        if (leaveWhenDone) scope.launch { if (leaveWhenDone) disconnect() }
     }
 
     internal fun thumbFile(context: Context, item: CameraMediaItem): File {

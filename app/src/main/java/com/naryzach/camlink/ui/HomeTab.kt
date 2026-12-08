@@ -117,6 +117,8 @@ fun HomeTab(
                 subtitle = when {
                     shutterReady -> "Tap to take photo"
                     settings.paused -> "Paused"
+                    settings.camera != null && !settings.keepOn -> "Off"
+                    status.phase == Phase.Asleep -> "Asleep: tap to wake"
                     else -> "Waiting for camera"
                 },
                 highlighted = shutterReady,
@@ -133,27 +135,29 @@ fun HomeTab(
             )
         }
 
-        if (settings.camera == null) {
+        // a camera that no longer knows this phone has to be paired again: reconnecting to it cannot work
+        if (settings.camera == null || status.phase == Phase.NeedsRepair) {
             PairCard(onPair = p.pairCamera)
         } else {
             Section("Shooting & background") {
-                SwitchRow(
-                    "Keep GPS on",
-                    "Auto-connects when the camera wakes and geotags every shot.",
-                    settings.keepOn,
-                    onChange = p.setKeepOn,
-                )
-                if (settings.keepOn) {
-                    if (settings.paused) {
-                        Button(
-                            onClick = { LinkService.send(context, LinkService.ACTION_RESUME) },
-                            modifier = Modifier.fillMaxWidth().height(44.dp),
-                        ) { Text("Resume Bluetooth & GPS", maxLines = 1) }
-                    } else {
+                // a paired camera is simply connected whenever it is awake; the one control is stopping that and starting it again
+                if (settings.paused || !settings.keepOn) {
+                    Button(
+                        onClick = { if (settings.keepOn) LinkService.send(context, LinkService.ACTION_RESUME) else p.turnOn() },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) { Text("Resume Bluetooth & GPS", maxLines = 1) }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (status.phase == Phase.Asleep) {
+                            Button(
+                                onClick = { LinkService.send(context, LinkService.ACTION_RESUME) },
+                                modifier = Modifier.weight(1f).height(44.dp),
+                            ) { Text("Wake camera", maxLines = 1) }
+                        }
                         OutlinedButton(
                             onClick = { LinkService.send(context, LinkService.ACTION_PAUSE) },
-                            modifier = Modifier.fillMaxWidth().height(44.dp),
-                        ) { Text("Pause (let camera sleep)", maxLines = 1) }
+                            modifier = Modifier.weight(1f).height(44.dp),
+                        ) { Text(if (status.phase == Phase.Asleep) "Pause" else "Pause Bluetooth & GPS", maxLines = 1) }
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -288,7 +292,7 @@ private fun dotColor(phase: Phase): Color = when (phase) {
     Phase.Connected, Phase.WaitingForFix -> Color(0xFF3F8EDB)
     Phase.ConfirmOnCamera, Phase.Searching, Phase.Waiting, Phase.Connecting -> Color(0xFFE0A100)
     Phase.BluetoothOff, Phase.NeedsPermission, Phase.NeedsRepair -> MaterialTheme.colorScheme.error
-    Phase.Off, Phase.NoCamera, Phase.Paused -> MaterialTheme.colorScheme.outline
+    Phase.Off, Phase.NoCamera, Phase.Paused, Phase.Asleep -> MaterialTheme.colorScheme.outline
 }
 
 @Composable

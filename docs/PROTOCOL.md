@@ -184,3 +184,32 @@ Canon `.CR3` files use ISO BMFF (`ftyp` / `moov` / `mdat`) containers (`Cr3Extra
   - `CMT2` — ExifIFD (ExposureTime, FNumber, ISO, LensModel, DateTimeOriginal, etc.)
   - `CMT4` — GPSInfo IFD (Latitude, Longitude, Altitude, UTC timestamp)
 - `Cr3Extractor` merges `CMT1` + `CMT2` + `CMT4` into a single valid little-endian TIFF structure with relocated offsets and injects it as a JPEG `APP1 Exif\0\0` segment right after `FF D8`, so the extracted JPEG preserves full camera EXIF and GPS coordinates in Android's gallery and downstream photo libraries.
+
+---
+
+## 7. The advertisement: awake, asleep or switched off
+
+While nothing is connected, the camera's advertisement carries manufacturer data under company id `0x01A9` (Canon). Layout from Camera Connect's scan callback (`com.canon.eos.d.onScanResult`, applied by `f.j`):
+
+| Bytes | Meaning |
+|---|---|
+| `0` | `0x01` (camera) |
+| `1..2` | Model id, little-endian (`0x330B` = R6 II) |
+| `3..4` | 6-byte form: last two bytes of the registered phone's UUID (`0000` while pairing) |
+| `5` | 6-byte form: status. Bits 1–2: `0` = auto power off, `1` = on, `2` = power switch off. Bit 0: not used by CamLink |
+
+A 19-byte form carries a whole UUID in `3..18` and no status; Camera Connect treats it as on.
+
+Seen on the R6 II (2026-12-07):
+
+| Camera | Data |
+|---|---|
+| Pairing mode | `01 0b33 0000 02` |
+| Awake | `01 0b33 xxxx 02` |
+| Asleep (auto power off) | `01 0b33 xxxx 01` |
+| Power switch off | `01 0b33 xxxx 05` |
+
+**What matters for GPS:**
+- The camera hangs up (`status 19`) when its auto power off fires, even while positions are being written, and advertises "asleep" a few seconds later.
+- **Connecting to a sleeping camera wakes it.** Reconnecting after every hang-up, or leaving an `autoConnect` request pending, keeps it awake indefinitely. Connect only when the advertisement says on.
+- Whether the advertisement is merely present says nothing: a sleeping camera advertises too, and Android's presence reports for it come and go.

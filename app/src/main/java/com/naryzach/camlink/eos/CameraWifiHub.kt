@@ -43,6 +43,18 @@ object CameraWifiHub {
     enum class PhaseState { Idle, Connecting, Connected, Failed }
     enum class ConnectMode { Auto, DirectWifi, CurrentWifi }
 
+    /**
+     * When to offer another way to connect. A normal automatic connect takes 15 to 20 seconds on the R6 II (13 to 16 for the camera's
+     * Wi-Fi to come up and be joined, a few more to wake a sleeping camera), so asking earlier interrupted connects that would have worked.
+     */
+    const val SLOW_PROMPT_MS = 35_000L
+
+    /** How long "Keep waiting" puts the offer away for. */
+    const val SLOW_PROMPT_AGAIN_MS = 30_000L
+
+    /** How long to wait for the Bluetooth link to a camera that was asleep or switched off. */
+    private const val BLUETOOTH_WAIT_MS = 30_000L
+
     data class State(
         val phase: PhaseState = PhaseState.Idle,
         val message: String = "",
@@ -390,19 +402,24 @@ object CameraWifiHub {
                     return EosConnector.Result.Failed("Bluetooth is paused. Resume on the Home tab to wake camera Wi-Fi automatically.")
                 }
 
-                // If BLE is still waking up/searching, wait briefly for it rather than falling back to a dead SSID
+                // If BLE is still waking up/searching, wait for it rather than falling back to a dead SSID
                 if (!LinkBus.status.value.connected) {
                     _state.update { it.copy(phase = PhaseState.Connecting, message = "Waiting for camera Bluetooth…") }
-                    val deadline = System.currentTimeMillis() + 10_000L
+                    // The camera may be asleep or switched off (it can still hand over its pictures then), and CamLink leaves such a camera
+                    // alone. So ask it to connect anyway, whatever it last heard from the camera, and keep asking: the request is only
+                    // heard while the link is waiting for the camera.
+                    val deadline = System.currentTimeMillis() + BLUETOOTH_WAIT_MS
                     while (!LinkBus.status.value.connected && System.currentTimeMillis() < deadline) {
                         val ph = LinkBus.status.value.phase
-                        if (ph == Phase.BluetoothOff || ph == Phase.NeedsPermission || ph == Phase.NeedsRepair || ph == Phase.Off) {
-                            return EosConnector.Result.Failed("Camera Bluetooth isn't active (${ph.title}). Turn on the camera or use EOS Utility Wi-Fi below.")
+                        if (ph == Phase.Off) return EosConnector.Result.Failed("CamLink is turned off. Tap Resume on the Home tab, then try again.")
+                        if (ph == Phase.BluetoothOff || ph == Phase.NeedsPermission || ph == Phase.NeedsRepair) {
+                            return EosConnector.Result.Failed("Camera Bluetooth isn't active (${ph.title}). Check the Home tab, or use EOS Utility Wi-Fi below.")
                         }
-                        delay(250)
+                        LinkBus.wake()
+                        delay(500)
                     }
                     if (!LinkBus.status.value.connected) {
-                        return EosConnector.Result.Failed("Camera didn't answer over Bluetooth yet. Make sure the camera is awake and nearby.")
+                        return EosConnector.Result.Failed("The camera didn't answer over Bluetooth. Make sure it is nearby, with its battery in.")
                     }
                 }
 

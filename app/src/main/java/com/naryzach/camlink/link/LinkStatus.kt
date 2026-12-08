@@ -13,8 +13,9 @@ import java.time.LocalTime
 
 /** Where the link to the camera is, in the words the screen and the notification use. */
 enum class Phase(val title: String, val hint: String) {
-    Off("Off", "Turn on Keep GPS on to connect to the camera."),
-    Paused("Paused", "Bluetooth and GPS are off so the camera can sleep and the phone rests. Resume when you start shooting."),
+    Off("Off", "CamLink is turned off. Tap Resume to connect to the camera again."),
+    Paused("Paused", "Bluetooth and GPS are off. Tap Resume when you want them back."),
+    Asleep("Camera asleep", "CamLink is leaving it alone. GPS comes back by itself when you wake the camera."),
     NoCamera("No camera paired", "Pair your camera to get started."),
     BluetoothOff("Bluetooth is off", "Turn Bluetooth on. The link resumes by itself."),
     NeedsPermission("Permission needed", "Open Setup below and allow what is missing."),
@@ -96,11 +97,15 @@ object LinkBus {
 
     /** Asks [LinkService] to wake and join the camera's Wi-Fi over Bluetooth. Waits briefly if BLE is mid-reconnect. */
     suspend fun acquireWifi(onStatus: (String) -> Unit = {}): WifiHandoffResult {
+        // opening live view or the photos is using the camera: it may be woken, and then the link takes a few seconds to come up
+        val wasAsleep = _status.value.phase == Phase.Asleep
+        if (wasAsleep) onStatus("Waking the camera…")
+        wake()
         if (!_status.value.connected) {
             val phase = _status.value.phase
-            if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting) {
+            if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting || phase == Phase.Asleep) {
                 onStatus("Waiting for Bluetooth camera link…")
-                val up = kotlinx.coroutines.withTimeoutOrNull(6_000) {
+                val up = kotlinx.coroutines.withTimeoutOrNull(if (wasAsleep) 15_000 else 6_000) {
                     _status.first { it.connected }
                 }
                 if (up == null) {
@@ -118,6 +123,16 @@ object LinkBus {
 
     fun releaseWifi() {
         _commands.tryEmit(CameraCommand.ReleaseWifi)
+    }
+
+    private val _wake = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** Requests to connect even though the camera is asleep. Only the service listens, and only while it waits for the camera. */
+    val wakeRequests: SharedFlow<Unit> = _wake.asSharedFlow()
+
+    /** The user needs the camera now: if CamLink is leaving a sleeping camera alone, it connects anyway, which wakes it. */
+    fun wake() {
+        _wake.tryEmit(Unit)
     }
 
     private val _nearby = MutableSharedFlow<Unit>(extraBufferCapacity = 1)

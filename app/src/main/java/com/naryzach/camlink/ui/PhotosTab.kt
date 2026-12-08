@@ -1,7 +1,9 @@
 package com.naryzach.camlink.ui
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -33,7 +35,6 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -49,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -66,8 +68,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
@@ -90,6 +90,9 @@ import java.util.Locale
 
 private val DATE_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy · HH:mm", Locale.US)
 private val RAW_MODES = listOf("jpeg" to "JPEG", "raw" to "RAW (CR3)", "both" to "Both")
+/** Short labels for the toolbar button and the longer ones in its menu, in the order of [RAW_MODES]. */
+private val RAW_PILLS = listOf("JPEG", "RAW", "JPG+RAW")
+private val RAW_MENU = listOf("Save RAW files as JPEG", "Save the original RAW (CR3)", "Save both")
 
 @Composable
 fun PhotosTab() {
@@ -99,19 +102,13 @@ fun PhotosTab() {
     val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
     val backedUpCount = if (nasUi.loadedOnce) nasUi.files.size else savedPhotos.count { it.isBackedUp }
 
+    // no big title: the bottom bar already says "Photos", and the pictures need the room
     Column(
         Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text(
-            "Photos",
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(start = 4.dp, top = 4.dp),
-        )
-
         // Equal-width segmented selector: never overflows or wraps!
         SegmentedBar(
             options = listOf(
@@ -149,7 +146,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     LaunchedEffect(ui.phase, ui.connectMode, ui.connectingSinceMs, snoozeCount) {
         showSlowPrompt = false
         if (ui.phase == PhotosController.Phase.Connecting && ui.connectMode == CameraWifiHub.ConnectMode.Auto) {
-            val waitMs = if (snoozeCount == 0) 9_000L else 20_000L
+            val waitMs = if (snoozeCount == 0) CameraWifiHub.SLOW_PROMPT_MS else CameraWifiHub.SLOW_PROMPT_AGAIN_MS
             delay(waitMs)
             showSlowPrompt = true
         }
@@ -157,22 +154,6 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
 
     val downloadedNames = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone }.map { it.sourceFilename }.toSet() }
     val backedUpNames = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp }.map { it.sourceFilename }.toSet() }
-
-    // Clean, always-visible RAW format bar
-    Row(
-        Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text("RAW as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-        val modeIdx = RAW_MODES.indexOfFirst { it.first == settings.downloadMode }.coerceAtLeast(0)
-        SegmentedBar(
-            options = RAW_MODES.map { it.second },
-            selectedIndex = modeIdx,
-            onSelect = { idx -> CameraPrefs.update { it.copy(downloadMode = RAW_MODES[idx].first) } },
-            modifier = Modifier.weight(1f),
-        )
-    }
 
     when (ui.phase) {
         PhotosController.Phase.Idle -> {
@@ -257,40 +238,63 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
             }
         }
         PhotosController.Phase.Ready -> {
-            // Card selector + compact icon controls (never clips!)
+            // One slim toolbar: card, what RAW files are saved as, count, and either the card controls or the actions for the selection
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().height(40.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (ui.storages.size > 1) {
+                if (selectedHandles.isEmpty() && ui.storages.size > 1) {
                     val cardIdx = ui.storages.indexOfFirst { it.id == ui.selectedStorageId }.coerceAtLeast(0)
-                    SegmentedBar(
+                    MenuPill(
+                        label = ui.storages[cardIdx].label,
                         options = ui.storages.map { it.label },
                         selectedIndex = cardIdx,
-                        onSelect = { idx ->
+                        onSelect = { idx -> PhotosController.selectStorage(ui.storages[idx].id) },
+                    )
+                }
+                val modeIdx = RAW_MODES.indexOfFirst { it.first == settings.downloadMode }.coerceAtLeast(0)
+                MenuPill(
+                    label = RAW_PILLS[modeIdx],
+                    options = RAW_MENU,
+                    selectedIndex = modeIdx,
+                    onSelect = { idx -> CameraPrefs.update { it.copy(downloadMode = RAW_MODES[idx].first) } },
+                )
+                Text(
+                    if (selectedHandles.isEmpty()) "${ui.items.size} items" else "${selectedHandles.size} selected",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (selectedHandles.isNotEmpty()) {
+                    TextButton(onClick = { selectedHandles = emptySet() }, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Clear", maxLines = 1) }
+                    Button(
+                        enabled = ui.download == null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        onClick = {
+                            val chosen = ui.items.filter { it.handle in selectedHandles }
+                            PhotosController.download(context, chosen, settings.downloadMode)
                             selectedHandles = emptySet()
-                            PhotosController.selectStorage(ui.storages[idx].id)
                         },
-                        modifier = Modifier.weight(1f),
-                    )
+                    ) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Text(" Download", maxLines = 1)
+                    }
                 } else {
-                    Text(
-                        ui.storages.firstOrNull()?.label ?: "Card",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                IconButton(onClick = { PhotosController.refresh() }, enabled = ui.download == null, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
-                }
-                IconButton(
-                    onClick = { selectedHandles = emptySet(); PhotosController.disconnect() },
-                    enabled = ui.download == null,
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(Icons.Filled.Close, contentDescription = "Disconnect")
+                    if (ui.items.isNotEmpty()) {
+                        TextButton(
+                            enabled = ui.download == null,
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            onClick = { selectedHandles = ui.items.take(10).map { it.handle }.toSet() },
+                        ) { Text("Select 10", maxLines = 1) }
+                    }
+                    IconButton(onClick = { PhotosController.refresh() }, enabled = ui.download == null, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                    IconButton(onClick = { PhotosController.disconnect() }, enabled = ui.download == null, modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Close, contentDescription = "Disconnect")
+                    }
                 }
             }
 
@@ -318,42 +322,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 }
             }
             if (ui.notice.isNotEmpty()) {
-                Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 2)
-            }
-
-            // Selection action bar
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    if (selectedHandles.isEmpty()) "${ui.items.size} items" else "${selectedHandles.size} selected",
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                )
-                if (selectedHandles.isNotEmpty()) {
-                    TextButton(onClick = { selectedHandles = emptySet() }) { Text("Clear", maxLines = 1) }
-                    Button(
-                        enabled = ui.download == null,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        onClick = {
-                            val chosen = ui.items.filter { it.handle in selectedHandles }
-                            PhotosController.download(context, chosen, settings.downloadMode)
-                            selectedHandles = emptySet()
-                        },
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Text(" Download", maxLines = 1)
-                    }
-                } else if (ui.items.isNotEmpty()) {
-                    FilledTonalButton(
-                        enabled = ui.download == null,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        onClick = { selectedHandles = ui.items.take(10).map { it.handle }.toSet() },
-                    ) { Text("Select 10", maxLines = 1) }
-                }
+                Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             // 3-column photo grid
@@ -401,20 +370,20 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
         )
     }
 
-    inspecting?.let { item ->
-        CameraPhotoDialog(
-            item = item,
-            thumbPath = ui.thumbPaths[item.handle],
+    inspecting?.let { opened ->
+        val items = ui.items
+        CameraViewer(
+            items = items,
+            start = items.indexOfFirst { it.handle == opened.handle }.coerceAtLeast(0),
+            thumbPaths = ui.thumbPaths,
+            onPhone = downloadedNames,
+            backedUp = backedUpNames,
+            selected = selectedHandles,
             downloadMode = settings.downloadMode,
-            busy = ui.download != null,
-            onDownload = { mode ->
-                PhotosController.download(context, listOf(item), mode)
-                inspecting = null
-            },
-            onSelect = {
-                selectedHandles = selectedHandles + item.handle
-                inspecting = null
-            },
+            download = ui.download,
+            notice = ui.notice,
+            onToggleSelect = { handle -> selectedHandles = if (handle in selectedHandles) selectedHandles - handle else selectedHandles + handle },
+            onDownload = { item, mode -> PhotosController.download(context, listOf(item), mode) },
             onDismiss = { inspecting = null },
         )
     }
@@ -493,66 +462,83 @@ private fun CameraPhotoTile(
     }
 }
 
+/** The camera's pictures full screen; swipe for the next one. Downloading keeps you here so you can carry on looking. */
 @Composable
-private fun CameraPhotoDialog(
-    item: CameraMediaItem,
-    thumbPath: String?,
+private fun CameraViewer(
+    items: List<CameraMediaItem>,
+    start: Int,
+    thumbPaths: Map<Int, String>,
+    onPhone: Set<String>,
+    backedUp: Set<String>,
+    selected: Set<Int>,
     downloadMode: String,
-    busy: Boolean,
-    onDownload: (String) -> Unit,
-    onSelect: () -> Unit,
+    download: PhotosController.DownloadProgress?,
+    notice: String,
+    onToggleSelect: (Int) -> Unit,
+    onDownload: (CameraMediaItem, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val bmp by loadBitmapState(thumbPath)
-    val whenText = remember(item.epochSeconds) {
-        if (item.epochSeconds > 0) Instant.ofEpochSecond(item.epochSeconds).atZone(ZoneId.systemDefault()).format(DATE_FMT) else "Unknown date"
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(item.filename, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp!!,
-                        contentDescription = item.filename,
-                        modifier = Modifier.fillMaxWidth().aspectRatio(3f / 2f).clip(RoundedCornerShape(10.dp)),
-                        contentScale = ContentScale.Crop,
+    val context = LocalContext.current
+    SwipeViewer(
+        count = items.size,
+        initialIndex = start,
+        key = { items[it].handle },
+        title = { items.getOrNull(it)?.filename.orEmpty() },
+        subtitle = { index ->
+            items.getOrNull(index)?.let { item ->
+                val where = when (item.filename) {
+                    in backedUp -> "Backed up"
+                    in onPhone -> "On phone"
+                    else -> ""
+                }
+                listOf(item.kind.badge, formatSize(item.sizeBytes), whenText(item.epochSeconds), where).filter { it.isNotEmpty() }.joinToString(" · ")
+            }.orEmpty()
+        },
+        onDismiss = onDismiss,
+        bottomActions = { index ->
+            items.getOrNull(index)?.let { item ->
+                val busy = download != null
+                if (download != null) {
+                    Text("Downloading ${download.index}/${download.total}: ${download.currentName}", color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                    LinearProgressIndicator(
+                        progress = { if (download.bytesTotal > 0) (download.bytesDone.toFloat() / download.bytesTotal).coerceIn(0f, 1f) else 0f },
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                } else if (notice.isNotEmpty()) {
+                    Text(notice, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text("${item.kind.badge} · ${formatSize(item.sizeBytes)} · $whenText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (item.kind == MediaKind.Raw) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { onDownload("jpeg") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Text("JPEG", maxLines = 1)
-                        }
-                        FilledTonalButton(onClick = { onDownload("raw") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Text("RAW", maxLines = 1)
-                        }
+                val tight = PaddingValues(horizontal = 4.dp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onToggleSelect(item.handle) }, modifier = Modifier.weight(1f), contentPadding = tight) {
+                        Text(if (item.handle in selected) "Selected ✓" else "Select", maxLines = 1)
                     }
-                    Button(onClick = { onDownload("both") }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                        Text("Download JPEG + RAW", maxLines = 1)
+                    if (item.kind == MediaKind.Raw) {
+                        FilledTonalButton(onClick = { onDownload(item, "jpeg") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("JPEG", maxLines = 1) }
+                        FilledTonalButton(onClick = { onDownload(item, "raw") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("RAW", maxLines = 1) }
+                        Button(onClick = { onDownload(item, "both") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("Both", maxLines = 1) }
+                    } else {
+                        Button(onClick = { onDownload(item, downloadMode) }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("Download", maxLines = 1) }
                     }
                 }
             }
         },
-        confirmButton = {
-            if (item.kind != MediaKind.Raw) {
-                Button(onClick = { onDownload(downloadMode) }, enabled = !busy) { Text("Download", maxLines = 1) }
-            }
-        },
-        dismissButton = {
-            Row {
-                TextButton(onClick = onSelect) { Text("Select", maxLines = 1) }
-                TextButton(onClick = onDismiss) { Text("Close", maxLines = 1) }
-            }
-        },
-    )
+    ) { index, _ ->
+        val item = items[index]
+        LaunchedEffect(item.handle) { PhotosController.requestThumbnail(context, item) }
+        val bmp by loadBitmapState(thumbPaths[item.handle])
+        val image = bmp
+        if (image != null) {
+            Image(bitmap = image, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        } else {
+            CircularProgressIndicator(color = Color.White)
+        }
+        if (item.kind == MediaKind.Video) Icon(Icons.Filled.Videocam, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(56.dp))
+    }
 }
 
 @Composable
 private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyHint: String) {
-    val context = LocalContext.current
+    var viewing by remember { mutableStateOf<String?>(null) }
     if (photos.isEmpty()) {
         Card(
             Modifier.fillMaxWidth(),
@@ -580,15 +566,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                    .clickable(enabled = photo.contentUri.isNotEmpty()) {
-                        runCatching {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(Uri.parse(photo.contentUri), photo.mimeType)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(intent)
-                        }
-                    },
+                    .clickable { viewing = photo.id },
             ) {
                 if (bmp != null) {
                     Image(bitmap = bmp!!, contentDescription = photo.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -625,6 +603,76 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
             }
         }
     }
+    viewing?.let { id ->
+        PhoneViewer(photos = photos, start = photos.indexOfFirst { it.id == id }.coerceAtLeast(0), onDismiss = { viewing = null })
+    }
+}
+
+/** Pictures saved on this phone, full screen and swipeable. The arrow opens the file in another app (editing, RAW, video). */
+@Composable
+private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    SwipeViewer(
+        count = photos.size,
+        initialIndex = start,
+        key = { photos[it].id },
+        title = { photos.getOrNull(it)?.filename.orEmpty() },
+        subtitle = { index ->
+            photos.getOrNull(index)?.let { photo ->
+                listOf(photo.formatBadge, formatSize(photo.sizeBytes), whenText(photo.takenEpochSec), if (photo.isBackedUp) "Backed up" else "")
+                    .filter { it.isNotEmpty() }.joinToString(" · ")
+            }.orEmpty()
+        },
+        onDismiss = onDismiss,
+        topActions = { index ->
+            photos.getOrNull(index)?.let { photo ->
+                IconButton(onClick = { openInAnotherApp(context, photo) }) {
+                    Icon(Icons.Filled.OpenInNew, contentDescription = "Open in another app", tint = Color.White)
+                }
+            }
+        },
+    ) { index, _ ->
+        val photo = photos[index]
+        val full by produceState<ImageBitmap?>(initialValue = null, key1 = photo.contentUri) {
+            value = withContext(Dispatchers.IO) { decodePhonePhoto(context, photo) }
+        }
+        val thumb by loadBitmapState(photo.thumbPath.ifEmpty { null })
+        val image = full ?: thumb
+        if (image != null) {
+            Image(bitmap = image, contentDescription = photo.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        } else {
+            Icon(Icons.Filled.Photo, contentDescription = null, tint = Color(0xFFB0B8C5), modifier = Modifier.size(48.dp))
+        }
+        if (!photo.mimeType.startsWith("image/")) {
+            Text(
+                "Use the arrow above to open this ${photo.formatBadge} file",
+                color = Color.White,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp)).padding(8.dp),
+            )
+        }
+    }
+}
+
+private fun openInAnotherApp(context: Context, photo: SavedPhoto) {
+    runCatching {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(photo.contentUri), photo.mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(intent)
+    }
+}
+
+/** The saved picture itself at about screen size, turned the right way up. Null for videos and RAW files (their thumbnail is shown instead). */
+private fun decodePhonePhoto(context: Context, photo: SavedPhoto): ImageBitmap? {
+    if (!photo.mimeType.startsWith("image/") || photo.contentUri.isEmpty()) return null
+    return runCatching {
+        val source = ImageDecoder.createSource(context.contentResolver, Uri.parse(photo.contentUri))
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 2400))
+        }.asImageBitmap()
+    }.getOrNull()
 }
 
 @Composable
@@ -658,26 +706,19 @@ private fun ColumnScope.NasPhotosSection() {
         return
     }
 
-    // Header row: host summary + optional Immich gallery button + refresh
+    // one line: how many files and where, optional Immich button, refresh
     Row(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().height(40.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                "${cfg.host} · ${cfg.remoteDir}",
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                if (ui.loading) "Loading NAS folder…" else "${ui.files.size} backed up file(s)",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-        }
+        Text(
+            (if (ui.loading) "Loading…" else "${ui.files.size} files") + " · ${cfg.host}:${cfg.remoteDir}",
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = 4.dp),
+        )
         if (cfg.galleryUrl.isNotBlank()) {
             FilledTonalButton(
                 onClick = {
@@ -825,167 +866,104 @@ private fun ColumnScope.NasPhotosSection() {
         }
     }
 
-    viewing?.let { file ->
-        NasPhotoViewerDialog(
-            file = file,
-            initialPreviewPath = ui.previewPaths[file.filename],
-            galleryUrl = cfg.galleryUrl,
-            saving = ui.saving,
+    viewing?.let { opened ->
+        val files = ui.files
+        NasViewer(
+            files = files,
+            start = files.indexOfFirst { it.remotePath == opened.remotePath }.coerceAtLeast(0),
+            previewPaths = ui.previewPaths,
+            openingFile = ui.openingFile,
             progress = ui.downloadProgress,
-            onSave = { asJpeg ->
-                NasBrowserController.saveToPhone(context, file, convertRawToJpeg = asJpeg)
-            },
+            saving = ui.saving,
+            notice = ui.notice,
+            galleryUrl = cfg.galleryUrl,
             onDismiss = { viewing = null },
         )
     }
 }
 
+/** The pictures on the NAS, full screen and swipeable. A preview is fetched only for the picture you stop on. */
 @Composable
-private fun NasPhotoViewerDialog(
-    file: RemoteFile,
-    initialPreviewPath: String?,
-    galleryUrl: String,
-    saving: Boolean,
+private fun NasViewer(
+    files: List<RemoteFile>,
+    start: Int,
+    previewPaths: Map<String, String>,
+    openingFile: String?,
     progress: Float,
-    onSave: (Boolean) -> Unit,
+    saving: Boolean,
+    notice: String,
+    galleryUrl: String,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
-    var previewPath by remember(file.remotePath) { mutableStateOf(initialPreviewPath) }
-    var loadError by remember(file.remotePath) { mutableStateOf("") }
-    var loadingPreview by remember(file.remotePath) { mutableStateOf(false) }
-
-    LaunchedEffect(file.remotePath) {
-        if (previewPath == null || !File(previewPath!!).isFile) {
-            loadingPreview = true
-            val res = NasBrowserController.loadPreview(context, file)
-            res.onSuccess { previewPath = it }
-            res.onFailure { loadError = it.message ?: "Could not load preview." }
-            loadingPreview = false
-        }
-    }
-
-    val bmp by loadBitmapState(previewPath)
-    val whenText = remember(file.mtimeEpochSec) {
-        if (file.mtimeEpochSec > 0) Instant.ofEpochSecond(file.mtimeEpochSec).atZone(ZoneId.systemDefault()).format(DATE_FMT) else ""
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .background(Color(0xFF0B0D12))
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            // Top bar
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        file.filename,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        listOf(file.formatBadge, formatSize(file.sizeBytes), whenText).filter { it.isNotEmpty() }.joinToString(" · "),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFB0B8C5),
-                        maxLines = 1,
-                    )
-                }
-                if (galleryUrl.isNotBlank()) {
-                    TextButton(
-                        onClick = {
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(galleryUrl.trim()))) }
-                        },
-                    ) {
-                        Text("Immich", color = Color(0xFF6BB5FF), maxLines = 1)
-                    }
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+    val errors = remember { mutableStateMapOf<String, String>() }
+    SwipeViewer(
+        count = files.size,
+        initialIndex = start,
+        key = { files[it].remotePath },
+        title = { files.getOrNull(it)?.filename.orEmpty() },
+        subtitle = { index ->
+            files.getOrNull(index)?.let { file ->
+                listOf(file.formatBadge, formatSize(file.sizeBytes), whenText(file.mtimeEpochSec)).filter { it.isNotEmpty() }.joinToString(" · ")
+            }.orEmpty()
+        },
+        onDismiss = onDismiss,
+        topActions = {
+            if (galleryUrl.isNotBlank()) {
+                TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(galleryUrl.trim()))) } }) {
+                    Text("Immich", maxLines = 1)
                 }
             }
-
-            // Image viewport
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                when {
-                    bmp != null -> {
-                        Image(
-                            bitmap = bmp!!,
-                            contentDescription = file.filename,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Fit,
-                        )
-                    }
-                    loadingPreview -> {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            CircularProgressIndicator(color = Color.White)
-                            Text(
-                                if (file.isRaw) "Fetching RAW & extracting 24 MP preview…" else "Loading from NAS…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFFB0B8C5),
-                            )
-                            if (progress > 0f) {
-                                LinearProgressIndicator(
-                                    progress = { progress },
-                                    modifier = Modifier.fillMaxWidth(0.6f),
-                                )
-                            }
+        },
+        bottomActions = { index ->
+            files.getOrNull(index)?.let { file ->
+                if (saving) {
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+                } else if (notice.isNotEmpty()) {
+                    Text(notice, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                if (file.extLower == "cr3") {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = true) }, enabled = !saving, modifier = Modifier.weight(1f)) {
+                            Text("Save JPEG", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.weight(1f)) {
+                            Text("Save RAW", maxLines = 1)
                         }
                     }
-                    loadError.isNotEmpty() -> {
-                        Text(
-                            loadError,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Color(0xFFB0B8C5),
-                            modifier = Modifier.padding(24.dp),
-                        )
+                } else {
+                    Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(" Save to phone", maxLines = 1)
                     }
                 }
             }
-
-            // Bottom action buttons
-            if (file.extLower == "cr3") {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { onSave(true) },
-                        enabled = !saving,
-                        modifier = Modifier.weight(1f).height(46.dp),
-                    ) {
-                        Text("Save JPEG", maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { onSave(false) },
-                        enabled = !saving,
-                        modifier = Modifier.weight(1f).height(46.dp),
-                    ) {
-                        Text("Save RAW", color = Color.White, maxLines = 1)
-                    }
-                }
-            } else {
-                Button(
-                    onClick = { onSave(false) },
-                    enabled = !saving,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                ) {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Text(" Save to phone", maxLines = 1)
-                }
+        },
+    ) { index, isCurrent ->
+        val file = files[index]
+        val path = previewPaths[file.filename]
+        LaunchedEffect(file.remotePath, isCurrent) {
+            if (isCurrent && (path == null || !File(path).isFile)) {
+                errors.remove(file.remotePath)
+                NasBrowserController.loadPreview(context, file).onFailure { errors[file.remotePath] = it.message ?: "Could not load preview." }
             }
+        }
+        val bmp by loadBitmapState(path)
+        val image = bmp
+        val error = errors[file.remotePath]
+        when {
+            image != null -> Image(bitmap = image, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            error != null -> Text(error, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFB0B8C5), modifier = Modifier.padding(24.dp))
+            isCurrent -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CircularProgressIndicator(color = Color.White)
+                Text(
+                    if (file.isRaw) "Fetching RAW & extracting preview…" else "Loading from NAS…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFB0B8C5),
+                )
+                if (openingFile == file.filename && progress > 0f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(0.6f))
+            }
+            else -> Icon(Icons.Filled.Photo, contentDescription = null, tint = Color(0xFFB0B8C5), modifier = Modifier.size(48.dp))
         }
     }
 }
@@ -999,6 +977,9 @@ private fun loadBitmapState(path: String?) = produceState<ImageBitmap?>(initialV
         }.getOrNull()
     }
 }
+
+private fun whenText(epochSeconds: Long): String =
+    if (epochSeconds > 0) Instant.ofEpochSecond(epochSeconds).atZone(ZoneId.systemDefault()).format(DATE_FMT) else ""
 
 private fun formatSize(bytes: Long): String = when {
     bytes >= 1_000_000 -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)

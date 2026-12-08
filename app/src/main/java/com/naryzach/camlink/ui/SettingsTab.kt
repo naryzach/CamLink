@@ -142,6 +142,11 @@ fun SettingsTab(p: PermissionActions) {
                 "Short double buzz when GPS reconnects after the camera wakes up.",
                 settings.buzz,
             ) { on -> CameraPrefs.update { it.copy(buzz = on) } }
+            Text(
+                "The camera's own auto power off decides when it sleeps. CamLink then leaves it alone, and sends GPS again when you wake it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         Section("Camera clock") {

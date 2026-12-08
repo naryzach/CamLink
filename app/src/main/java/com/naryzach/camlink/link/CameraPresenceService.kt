@@ -17,6 +17,7 @@ class CameraPresenceService : CompanionDeviceService() {
     }
 
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        // Android missing a few advertisements looks the same as the camera going: nothing is decided from this
         LinkBus.log("the system says the camera went away")
     }
 }

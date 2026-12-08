@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +28,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -44,8 +44,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.eos.PhotosController
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.link.LinkService
+import com.naryzach.camlink.link.Phase
 
 private enum class Tab(val label: String, val icon: ImageVector) {
     Home("Home", Icons.Filled.Home),
@@ -69,6 +72,11 @@ fun CamLinkRoot() {
         when {
             settings.camera == null -> Toast.makeText(context, "Pair a camera first", Toast.LENGTH_SHORT).show()
             settings.paused -> Toast.makeText(context, "CamLink is paused. Resume on the Home tab.", Toast.LENGTH_SHORT).show()
+            status.phase == Phase.Asleep -> {
+                // the service wakes the camera and takes the shot once it answers
+                Toast.makeText(context, "Waking the camera, then taking the photo…", Toast.LENGTH_SHORT).show()
+                LinkService.send(context, LinkService.ACTION_SHOOT)
+            }
             !status.connected -> Toast.makeText(context, "Camera not connected", Toast.LENGTH_SHORT).show()
             else -> {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -77,6 +85,10 @@ fun CamLinkRoot() {
         }
     }
 
+    // Leaving the Photos tab lets go of the camera's Wi-Fi. Decided by the selected tab, so that opening Live View from there (the tab stays
+    // selected) or turning the phone does not count as leaving.
+    LaunchedEffect(tab) { if (tab == Tab.Photos) PhotosController.stay() else PhotosController.leave() }
+
     if (liveOpen) {
         LiveScreen(onClose = { liveOpen = false })
         return
@@ -84,45 +96,48 @@ fun CamLinkRoot() {
 
     val liveReady = settings.camera != null || settings.wifiSsid.isNotBlank() || settings.cameraIp.isNotBlank()
 
-    Scaffold(
-        bottomBar = {
-            BottomBar(
-                selected = tab,
-                onSelect = { tab = it },
-                liveReady = liveReady,
-                onOpenLive = {
-                    if (!liveReady) {
-                        Toast.makeText(context, "Pair a camera or configure Wi-Fi in Settings first", Toast.LENGTH_SHORT).show()
-                    } else {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        liveOpen = true
+    // OverlayRoot lets a tab put something over the whole app, bottom bar included (the picture viewer)
+    OverlayRoot {
+        Scaffold(
+            bottomBar = {
+                BottomBar(
+                    selected = tab,
+                    onSelect = { tab = it },
+                    liveReady = liveReady,
+                    onOpenLive = {
+                        if (!liveReady) {
+                            Toast.makeText(context, "Pair a camera or configure Wi-Fi in Settings first", Toast.LENGTH_SHORT).show()
+                        } else {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            liveOpen = true
+                        }
+                    },
+                )
+            },
+        ) { inner ->
+            // [inner] already leaves room for the status bar; adding statusBarsPadding() as well left an empty band above every tab
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(inner),
+            ) {
+                when (tab) {
+                    Tab.Home -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        HomeTab(
+                            p = p,
+                            onOpenSettings = { tab = Tab.Settings },
+                            onTakePhoto = triggerShutter,
+                            onOpenPhotos = { tab = Tab.Photos },
+                            onOpenSync = { tab = Tab.Sync },
+                        )
                     }
-                },
-            )
-        },
-    ) { inner ->
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(inner)
-                .statusBarsPadding(),
-        ) {
-            when (tab) {
-                Tab.Home -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    HomeTab(
-                        p = p,
-                        onOpenSettings = { tab = Tab.Settings },
-                        onTakePhoto = triggerShutter,
-                        onOpenPhotos = { tab = Tab.Photos },
-                        onOpenSync = { tab = Tab.Sync },
-                    )
-                }
-                Tab.Photos -> PhotosTab()
-                Tab.Sync -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    SyncTab()
-                }
-                Tab.Settings -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    SettingsTab(p)
+                    Tab.Photos -> PhotosTab()
+                    Tab.Sync -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        SyncTab()
+                    }
+                    Tab.Settings -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        SettingsTab(p)
+                    }
                 }
             }
         }
