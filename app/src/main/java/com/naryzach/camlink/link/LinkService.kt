@@ -398,7 +398,7 @@ class LinkService : Service() {
         }
         if (work?.isActive != true) {
             work = scope.launch {
-                // Paused = no Bluetooth link and no GPS at all, so the camera can sleep and the phone rests. Cancelling [linkLoop] closes both.
+                // Paused = no Bluetooth link and no GPS at all, so the camera can sleep and the phone rests. Canceling [linkLoop] closes both.
                 CameraPrefs.settings.map { it.paused }.distinctUntilChanged().collectLatest { paused ->
                     if (paused) {
                         LinkBus.setPhase(Phase.Paused)

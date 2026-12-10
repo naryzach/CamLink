@@ -86,7 +86,7 @@ fun SwipeViewer(
                     HorizontalPager(
                         state = pager,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        beyondViewportPageCount = 1, // the neighbours are ready before you swipe to them
+                        beyondViewportPageCount = 1, // the neighbors are ready before you swipe to them
                         pageSpacing = 12.dp,
                         key = { index -> if (index < count) key(index) else index },
                     ) { index ->
@@ -103,7 +103,7 @@ fun SwipeViewer(
     }
 }
 
-/** White status and navigation bar icons while a black screen is up; the previous look comes back afterwards. */
+/** White status and navigation bar icons while a black screen is up; the previous look comes back afterward. */
 @Composable
 private fun LightBarIcons() {
     val view = LocalView.current

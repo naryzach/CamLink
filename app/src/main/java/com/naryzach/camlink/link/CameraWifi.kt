@@ -39,7 +39,7 @@ object CameraWifi {
         bssid: String? = null,
         /** Camera Connect sends WPA3 when the camera lists type 9 and the phone supports it; WPA2 is the fallback. */
         wpa3First: Boolean = true,
-        /** After a WPA3 attempt that found nothing, also try WPA2 (the old behaviour). Camera Connect does not: it waits for the one request. */
+        /** After a WPA3 attempt that found nothing, also try WPA2 (the old behavior). Camera Connect does not: it waits for the one request. */
         fallbackToWpa2: Boolean = true,
     ): CameraNetwork? {
         val manager = context.getSystemService(ConnectivityManager::class.java)
