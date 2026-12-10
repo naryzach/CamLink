@@ -34,17 +34,9 @@ fun Context.cameraAdvertisements(address: String, log: (String) -> Unit = {}): F
         return@callbackFlow
     }
     var failed = false
-    var bare = 0
     val callback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val data = result.scanRecord?.getManufacturerSpecificData(CameraAdvert.COMPANY_ID)
-            if (data != null) {
-                trySend(data)
-            } else if (bare++ < 30) {
-                // TEMPORARY (2026-12-09): what arrives without a status; not to be committed
-                val raw = result.scanRecord?.bytes?.take(40)?.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-                log("TEMP no status: connectable=${result.isConnectable} legacy=${result.isLegacy} type=${result.dataStatus} rssi=${result.rssi} raw=$raw")
-            }
+            result.scanRecord?.getManufacturerSpecificData(CameraAdvert.COMPANY_ID)?.let { trySend(it) }
         }
 
         override fun onScanFailed(errorCode: Int) {

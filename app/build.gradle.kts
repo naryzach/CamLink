@@ -13,8 +13,8 @@ android {
         // Android 13: the companion-device presence callbacks and the new GATT callbacks are all there, so there is one code path
         minSdk = 33
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
 
     buildTypes {
@@ -34,18 +34,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-        }
-        // TEMPORARY (2026-12-09): the release code installed over the debug app, to try it on the real phone; not to be committed
-        create("shrunk") {
-            initWith(getByName("release"))
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-shrunk"
-        }
-    }
-    sourceSets {
-        getByName("shrunk") {
-            kotlin.srcDir("src/debug/java")
-            manifest.srcFile("src/debug/AndroidManifest.xml")
         }
     }
     compileOptions {

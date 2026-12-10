@@ -96,13 +96,6 @@ class DebugReceiver : BroadcastReceiver() {
             // research: set the camera's Wi-Fi name/password without typing on the phone, then run the Wi-Fi test
             "wifi" -> CameraPrefs.update { it.copy(wifiSsid = intent.getStringExtra("ssid") ?: it.wifiSsid, wifiPass = intent.getStringExtra("pass") ?: it.wifiPass) }
             "probe" -> com.naryzach.camlink.link.WifiProbe.start(context)
-            // TEMPORARY test commands (2026-12-09), standing in for taps while the user is away; not to be committed
-            "off" -> { CameraPrefs.update { it.copy(keepOn = false, paused = false) }; LinkService.stop(context) }
-            "pause" -> LinkService.send(context, LinkService.ACTION_PAUSE)
-            "resume" -> LinkService.send(context, LinkService.ACTION_RESUME)
-            "wake" -> LinkBus.wake()
-            "photosopen" -> com.naryzach.camlink.eos.PhotosController.connect(context.applicationContext)
-            "photosleave" -> com.naryzach.camlink.eos.PhotosController.leave()
             "on" -> {
                 CameraPrefs.update { it.copy(keepOn = true, paused = false) }
                 LinkService.start(context)
