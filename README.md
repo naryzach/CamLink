@@ -75,6 +75,8 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action liveprobe
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action photoprobe
   ```
+  To drive the app without touching the phone, use `--es op` with `on`, `off`, `pause`, `resume`, `wake` (connect to a sleeping camera), `photosopen` or `photosleave`.
+- **Trying the release code on a paired phone:** `./gradlew :app:assembleShrunk` builds the shrunk release code under the debug app's id, with the commands above. Install it with `adb install -r` over the debug app (pairing and settings stay), then reinstall the debug APK. Read its log with `adb logcat -s CamLink`.
 - **Persistent on-device log:** `adb shell run-as com.naryzach.camlink.debug cat files/camlink.log` (also viewable under **Settings → Diagnostics**).
 
 ## Sleep and wake

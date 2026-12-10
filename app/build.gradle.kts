@@ -35,6 +35,19 @@ android {
                 "proguard-rules.pro"
             )
         }
+        // The release code (shrunk by R8) under the debug app's id, with the debug commands, to try it on a phone that is already paired:
+        // ./gradlew :app:assembleShrunk, then adb install -r over the debug app. It is not published.
+        create("shrunk") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-shrunk"
+        }
+    }
+    sourceSets {
+        getByName("shrunk") {
+            kotlin.srcDir("src/debug/java")
+            manifest.srcFile("src/debug/AndroidManifest.xml")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -15,6 +15,7 @@ import java.util.UUID
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op explore
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op write --es chr 00020002 --es hex 0a
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op on
+ * In place of taps: on, off, pause, resume, wake (connect to a sleeping camera), photosopen, photosleave.
  */
 class DebugReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -96,6 +97,13 @@ class DebugReceiver : BroadcastReceiver() {
             // research: set the camera's Wi-Fi name/password without typing on the phone, then run the Wi-Fi test
             "wifi" -> CameraPrefs.update { it.copy(wifiSsid = intent.getStringExtra("ssid") ?: it.wifiSsid, wifiPass = intent.getStringExtra("pass") ?: it.wifiPass) }
             "probe" -> com.naryzach.camlink.link.WifiProbe.start(context)
+            // these stand in for taps, so a computer can test the app without touching the phone
+            "off" -> { CameraPrefs.update { it.copy(keepOn = false, paused = false) }; LinkService.stop(context) }
+            "pause" -> LinkService.send(context, LinkService.ACTION_PAUSE)
+            "resume" -> LinkService.send(context, LinkService.ACTION_RESUME)
+            "wake" -> LinkBus.wake()
+            "photosopen" -> com.naryzach.camlink.eos.PhotosController.connect(context.applicationContext)
+            "photosleave" -> com.naryzach.camlink.eos.PhotosController.leave()
             "on" -> {
                 CameraPrefs.update { it.copy(keepOn = true, paused = false) }
                 LinkService.start(context)
