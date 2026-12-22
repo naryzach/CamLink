@@ -1,17 +1,19 @@
 package com.naryzach.camlink.eos
 
+import com.naryzach.camlink.camera.CameraBrand
+import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.ptp.PtpIp
 import com.naryzach.camlink.ptp.PtpIpClient
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.io.Closeable
 
 /**
  * A Canon EOS camera that has accepted our PTP/IP hello. All calls block (they talk to the camera), so call them from one background
  * coroutine at a time. The command sequence at startup is the one EOS Utility uses.
  */
-class EosCamera(private val client: PtpIpClient, private val log: (String) -> Unit = {}) : Closeable {
+class EosCamera(private val client: PtpIpClient, private val log: (String) -> Unit = {}) : RemoteCamera {
+    override val brand = CameraBrand.Canon
     private val _props = MutableStateFlow<Map<Int, Int>>(emptyMap())
 
     /** The camera's settings by property code (see [Eos]), kept current by [pollEvents]. */
@@ -22,11 +24,11 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     /** For each setting, the codes the camera accepts right now (it changes with the mode dial and the lens). */
     val available: StateFlow<Map<Int, List<Int>>> = _available.asStateFlow()
 
-    var model: String = ""
+    override var model: String = ""
         private set
     var deviceInfo: PtpIp.DeviceInfo? = null
         private set
-    var liveViewOn: Boolean = false
+    override var liveViewOn: Boolean = false
         private set
 
     /** Opens the session and remote mode. Throws if the camera refuses a step. */
@@ -60,6 +62,8 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         return added
     }
 
+    override fun poll(): List<CameraMediaItem> = pollEvents().mapNotNull { getObjectInfo(it.handle, it.sizeBytes) }.filter { it.isMedia }
+
     /** Fetches metadata for a single object handle via standard PTP GetObjectInfo (0x1008). */
     fun getObjectInfo(handle: Int, fallbackSizeBytes: Long = 0L): CameraMediaItem? {
         val reply = client.operation(EosFiles.OP_GET_OBJECT_INFO, handle)
@@ -77,13 +81,15 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     }
 
     /** Sets the camera's clock. The camera shows local time using the time zone it already has, so only UTC seconds are sent. */
-    fun setClock(epochSeconds: Long): Boolean = setProp(Eos.PROP_CLOCK, epochSeconds.toInt())
+    override fun setClock(epochSeconds: Long): Boolean = setProp(Eos.PROP_CLOCK, epochSeconds.toInt())
 
     /**
      * Takes a photo the way EOS Utility does: press (2), hold while the camera exposes, release (1). The photo stays on the camera's card
      * unless the capture destination was switched to the PC.
      */
-    fun shoot(holdMs: Long = 800): Boolean {
+    override fun shoot(): Boolean = shoot(holdMs = 800)
+
+    fun shoot(holdMs: Long): Boolean {
         enterRemoteShooting()
         // libgphoto2's way (press 3, release 3) is the one the R6 Mark II accepted in live view; EOS Utility's (2, 1) answered "device busy" there
         for ((press, release) in listOf(3 to 3, 2 to 1)) {
@@ -114,13 +120,13 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         pollEvents()
     }
 
-    fun startLiveView(): Boolean {
+    override fun startLiveView(): Boolean {
         enterRemoteShooting()
         liveViewOn = setProp(Eos.PROP_EVF_OUTPUT, Eos.EVF_PC_AND_CAMERA)
         return liveViewOn
     }
 
-    fun stopLiveView() {
+    override fun stopLiveView() {
         if (liveViewOn) setProp(Eos.PROP_EVF_OUTPUT, Eos.EVF_OFF)
         liveViewOn = false
     }
@@ -192,7 +198,7 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     }
 
     /** Lists the memory cards currently inserted in the camera (for example SD1 and SD2). */
-    fun listStorages(): List<CameraStorage> {
+    override fun listStorages(): List<CameraStorage> {
         val idsReply = client.operation(EosFiles.OP_GET_STORAGE_IDS)
         if (!idsReply.ok) return emptyList()
         return EosFiles.parseStorageIds(idsReply.data).mapNotNull { id ->
@@ -202,7 +208,7 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     }
 
     /** Lists all photos and videos on [storageId] in a single bulk PTP call, newest first. */
-    fun listMedia(storageId: Int): List<CameraMediaItem> {
+    override fun listMedia(storageId: Int): List<CameraMediaItem> {
         val reply = client.operation(EosFiles.OP_EOS_GET_OBJECT_INFO_EX_64_LFN, storageId, 0, 0x200000)
         if (!reply.ok) return emptyList()
         return EosFiles.parseObjectListEx64(reply.data)
@@ -219,6 +225,13 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         }
         return LiveView.jpegOf(bytes) ?: bytes
     }
+
+    override fun thumbnail(item: CameraMediaItem): ByteArray? = getThumbnail(item.handle)
+
+    override fun download(item: CameraMediaItem, output: java.io.OutputStream, onProgress: (Long, Long) -> Unit): Boolean =
+        downloadObject(item.handle, item.sizeBytes, output, onProgress)
+
+    override fun delete(item: CameraMediaItem): Boolean = deleteObject(item.handle)
 
     /**
      * Streams a full photo/RAW/video from the camera into [output] in 2 MB chunks via EOS_GetPartialObjectEx64 (0x9174).

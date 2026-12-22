@@ -20,12 +20,16 @@ data class PermState(
 ) {
     /** Enough to connect and send GPS while the app is open. */
     val canRun: Boolean get() = nearby && location
-    val doneCount: Int get() = listOf(nearby, location, background, notifications, battery).count { it }
-    val complete: Boolean get() = doneCount == TOTAL
+
+    /** What has to be allowed, one entry each. The location ones only count for cameras that want the phone's position. */
+    private fun needed(withLocation: Boolean): List<Boolean> =
+        if (withLocation) listOf(nearby, location, background, notifications, battery) else listOf(nearby, notifications, battery)
+
+    fun total(withLocation: Boolean): Int = needed(withLocation).size
+    fun done(withLocation: Boolean): Int = needed(withLocation).count { it }
+    fun complete(withLocation: Boolean): Boolean = needed(withLocation).all { it }
 
     companion object {
-        const val TOTAL = 5
-
         fun read(context: Context): PermState {
             fun granted(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
             val power = context.getSystemService(PowerManager::class.java)

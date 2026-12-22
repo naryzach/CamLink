@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A GoPro's Wi-Fi API is plain HTTP, which Android blocks unless it is allowed. Allowed for that one address only: the camera's own, on its own network. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.5.5.9</domain>
+    </domain-config>
+</network-security-config>

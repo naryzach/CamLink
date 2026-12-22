@@ -4,8 +4,13 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.naryzach.camlink.camera.CameraBrand
+import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.Hex
+import com.naryzach.camlink.gopro.GoProCamera
+import com.naryzach.camlink.gopro.GoProConnector
+import com.naryzach.camlink.gopro.GoProStatus
 import com.naryzach.camlink.link.CameraNetwork
 import com.naryzach.camlink.link.CameraWifi
 import com.naryzach.camlink.link.LinkBus
@@ -31,7 +36,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
- * Single shared coordinator for the camera's Wi-Fi + PTP/IP session.
+ * Single shared coordinator for the camera's Wi-Fi session: PTP/IP on a Canon, HTTP on a GoPro.
  *
  * Canon EOS cameras allow only ONE PTP/IP session at a time. Sharing this session across
  * Live View, Photos, and Auto-Backup eliminates session collisions (the Live View hang),
@@ -71,6 +76,9 @@ object CameraWifiHub {
         val activeConsumers: Set<Consumer> = emptySet(),
         val connectMode: ConnectMode = ConnectMode.Auto,
         val connectingSinceMs: Long = 0L,
+        val brand: CameraBrand = CameraBrand.Canon,
+        /** A GoPro's state; null while there is no GoPro connected. */
+        val goPro: GoProStatus? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -84,8 +92,8 @@ object CameraWifiHub {
     @Volatile
     private var liveViewWanted = false
 
-    private val commands = ConcurrentLinkedQueue<(EosCamera) -> Unit>()
-    private val lowPriority = ConcurrentLinkedQueue<(EosCamera) -> Unit>()
+    private val commands = ConcurrentLinkedQueue<(RemoteCamera) -> Unit>()
+    private val lowPriority = ConcurrentLinkedQueue<(RemoteCamera) -> Unit>()
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -212,12 +220,18 @@ object CameraWifiHub {
     }
 
     /** Enqueues a high-priority camera command (runs ahead of background thumbnails). */
-    fun enqueue(command: (EosCamera) -> Unit) {
+    fun enqueue(command: (RemoteCamera) -> Unit) {
         commands.add(command)
     }
 
+    /** Like [enqueue], for what only a Canon can do. Dropped when another make is connected. */
+    fun enqueueEos(command: (EosCamera) -> Unit) = enqueue { (it as? EosCamera)?.let(command) }
+
+    /** Like [enqueue], for what only a GoPro can do. Dropped when another make is connected. */
+    fun enqueueGoPro(command: (GoProCamera) -> Unit) = enqueue { (it as? GoProCamera)?.let(command) }
+
     /** Enqueues a low-priority task (e.g., thumbnail fetch) that runs when no user command or Live View frame needs the link. */
-    fun enqueueLowPriority(command: (EosCamera) -> Unit) {
+    fun enqueueLowPriority(command: (RemoteCamera) -> Unit) {
         lowPriority.add(command)
     }
 
@@ -229,8 +243,12 @@ object CameraWifiHub {
         _state.update { it.copy(zoomLevel = level) }
     }
 
-    fun publishProps(camera: EosCamera) {
-        _state.update { it.copy(props = camera.props.value, available = camera.available.value) }
+    /** Shows the screens what the camera last said about its settings. */
+    fun publish(camera: RemoteCamera) {
+        when (camera) {
+            is EosCamera -> _state.update { it.copy(props = camera.props.value, available = camera.available.value) }
+            is GoProCamera -> _state.update { it.copy(goPro = camera.status) }
+        }
     }
 
     fun incrementShots() {
@@ -257,6 +275,7 @@ object CameraWifiHub {
             activeConsumers = consumers.toSet(),
             connectMode = mode,
             connectingSinceMs = System.currentTimeMillis(),
+            brand = brand(),
         )
         sessionJob = scope.launch { runLoop(app, mode) }
     }
@@ -277,6 +296,19 @@ object CameraWifiHub {
         }
         if (!keepConsumers) requestedMode = ConnectMode.Auto
         _state.value = State(activeConsumers = if (keepConsumers) consumers.toSet() else emptySet())
+    }
+
+    private fun brand(): CameraBrand = CameraPrefs.current.camera?.brand ?: CameraBrand.Canon
+
+    /** How one try to connect ended, whatever the make. */
+    private sealed interface Attempt {
+        class Connected(val camera: RemoteCamera) : Attempt
+        class Failed(val reason: String) : Attempt
+    }
+
+    private fun EosConnector.Result.asAttempt(): Attempt = when (this) {
+        is EosConnector.Result.Connected -> Attempt.Connected(camera)
+        is EosConnector.Result.Failed -> Attempt.Failed(reason)
     }
 
     private fun guid(): ByteArray {
@@ -303,11 +335,11 @@ object CameraWifiHub {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                EosConnector.Result.Failed("Could not connect: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+                Attempt.Failed("Could not connect: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
             }
 
             when (result) {
-                is EosConnector.Result.Connected -> {
+                is Attempt.Connected -> {
                     attempt = 0
                     runConnected(result.camera)
                     if (!currentCoroutineContext().isActive || consumers.isEmpty()) return
@@ -317,13 +349,14 @@ object CameraWifiHub {
                             message = "Camera connection dropped. Reconnecting…",
                             liveViewOn = false,
                             frame = null,
+                            goPro = null,
                             connectingSinceMs = System.currentTimeMillis(),
                         )
                     }
                     releaseNetworkOnly(context)
                     delay(1_500)
                 }
-                is EosConnector.Result.Failed -> {
+                is Attempt.Failed -> {
                     log("try $attempt ($mode) failed: ${result.reason}")
                     releaseNetworkOnly(context)
                     // Don't retry immediately when blocked by VPN/EPERM or paused Bluetooth — surface the actionable message right away
@@ -342,7 +375,7 @@ object CameraWifiHub {
                         }
                         return
                     }
-                    // Give the camera's 5 GHz SoftAP time to finish tearing down before requesting it again (avoids subCode=7 busy)
+                    // Give the camera's SoftAP time to finish tearing down before requesting it again (avoids subCode=7 busy)
                     _state.update { it.copy(phase = PhaseState.Connecting, message = "Camera Wi-Fi resetting… retrying shortly") }
                     delay(4_500)
                 }
@@ -361,14 +394,16 @@ object CameraWifiHub {
         }
     }
 
-    private suspend fun connectOnce(context: Context, mode: ConnectMode): EosConnector.Result {
+    private suspend fun connectOnce(context: Context, mode: ConnectMode): Attempt {
         val settings = CameraPrefs.current
+        // the ways in besides Bluetooth (a network name typed in, an address) are all Canon's
+        if (brand() == CameraBrand.GoPro) return connectOverBluetooth(context, CameraBrand.GoPro)
 
         when (mode) {
             ConnectMode.DirectWifi -> {
                 val ssid = settings.wifiSsid.trim()
                 if (ssid.isEmpty()) {
-                    return EosConnector.Result.Failed("Enter the camera's EOS Utility Wi-Fi name (SSID) and password first.")
+                    return Attempt.Failed("Enter the camera's EOS Utility Wi-Fi name (SSID) and password first.")
                 }
                 _state.update { it.copy(phase = PhaseState.Connecting, message = "Joining $ssid (approve the Wi-Fi popup)…") }
                 val net = CameraWifi.join(context, ssid, settings.wifiPass, timeoutMs = 45_000, log = ::log)
@@ -376,14 +411,14 @@ object CameraWifiHub {
                     directNetwork = net
                     net.bindProcess()
                     _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session (confirm on camera if asked)…") }
-                    return EosConnector.connectOverNetwork(context, net.network, net.host, guid(), answerTimeoutMs = 30_000, log = ::log)
+                    return EosConnector.connectOverNetwork(context, net.network, net.host, guid(), answerTimeoutMs = 30_000, log = ::log).asAttempt()
                 }
-                return EosConnector.Result.Failed("Could not join '$ssid'. Make sure the camera is showing the EOS Utility Wi-Fi screen with that exact name and password.")
+                return Attempt.Failed("Could not join '$ssid'. Make sure the camera is showing the EOS Utility Wi-Fi screen with that exact name and password.")
             }
 
             ConnectMode.CurrentWifi -> {
                 _state.update { it.copy(phase = PhaseState.Connecting, message = "Looking for camera on current Wi-Fi…") }
-                return EosConnector.connect(context, "", guid(), answerTimeoutMs = 20_000, log = ::log)
+                return EosConnector.connect(context, "", guid(), answerTimeoutMs = 20_000, log = ::log).asAttempt()
             }
 
             ConnectMode.Auto -> {
@@ -391,73 +426,93 @@ object CameraWifiHub {
                 val ipHint = settings.cameraIp.trim()
                 if (ipHint.isNotEmpty()) {
                     _state.update { it.copy(phase = PhaseState.Connecting, message = "Connecting to $ipHint…") }
-                    return EosConnector.connect(context, ipHint, guid(), log = ::log)
+                    return EosConnector.connect(context, ipHint, guid(), log = ::log).asAttempt()
                 }
 
-                // 2. Primary path: zero-tap BLE -> 5 GHz Wi-Fi handoff. Never auto-falls back to EOS Utility Wi-Fi!
-                if (settings.camera == null) {
-                    return EosConnector.Result.Failed("No camera paired over Bluetooth. Pair your camera on the Home tab, or use EOS Utility Wi-Fi below.")
-                }
-                if (settings.paused) {
-                    return EosConnector.Result.Failed("Bluetooth is paused. Resume on the Home tab to wake camera Wi-Fi automatically.")
-                }
-
-                // If BLE is still waking up/searching, wait for it rather than falling back to a dead SSID
-                if (!LinkBus.status.value.connected) {
-                    _state.update { it.copy(phase = PhaseState.Connecting, message = "Waiting for camera Bluetooth…") }
-                    // The camera may be asleep or switched off (it can still hand over its pictures then), and CamLink leaves such a camera
-                    // alone. So ask it to connect anyway, whatever it last heard from the camera, and keep asking: the request is only
-                    // heard while the link is waiting for the camera.
-                    val deadline = System.currentTimeMillis() + BLUETOOTH_WAIT_MS
-                    while (!LinkBus.status.value.connected && System.currentTimeMillis() < deadline) {
-                        val ph = LinkBus.status.value.phase
-                        if (ph == Phase.Off) return EosConnector.Result.Failed("CamLink is turned off. Tap Resume on the Home tab, then try again.")
-                        if (ph == Phase.BluetoothOff || ph == Phase.NeedsPermission || ph == Phase.NeedsRepair) {
-                            return EosConnector.Result.Failed("Camera Bluetooth isn't active (${ph.title}). Check the Home tab, or use EOS Utility Wi-Fi below.")
-                        }
-                        LinkBus.wake()
-                        delay(500)
-                    }
-                    if (!LinkBus.status.value.connected) {
-                        return EosConnector.Result.Failed("The camera didn't answer over Bluetooth. Make sure it is nearby, with its battery in.")
-                    }
-                }
-
-                _state.update { it.copy(phase = PhaseState.Connecting, message = "Waking camera 5 GHz Wi-Fi…") }
-                return when (val wifi = LinkBus.acquireWifi { status -> _state.update { it.copy(phase = PhaseState.Connecting, message = status) } }) {
-                    is WifiHandoffResult.Joined -> {
-                        usedBleHandoff = true
-                        _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session…") }
-                        EosConnector.connectOverNetwork(context, wifi.network.network, wifi.network.host, guid(), log = ::log)
-                    }
-                    is WifiHandoffResult.Failed -> {
-                        log("BLE handoff failed: ${wifi.reason}")
-                        EosConnector.Result.Failed(wifi.reason)
-                    }
-                }
+                // 2. Primary path: zero-tap BLE -> Wi-Fi handoff. Never auto-falls back to EOS Utility Wi-Fi!
+                return connectOverBluetooth(context, CameraBrand.Canon)
             }
         }
     }
 
-    private suspend fun runConnected(camera: EosCamera) {
+    /** Asks the camera over Bluetooth to switch its Wi-Fi on, joins it, and opens a session. */
+    private suspend fun connectOverBluetooth(context: Context, brand: CameraBrand): Attempt {
+        if (brand == CameraBrand.GoPro && GoProConnector.pretendHost != null) return connectGoPro(null)
+        val settings = CameraPrefs.current
+        val otherWay = if (brand == CameraBrand.Canon) ", or use EOS Utility Wi-Fi below" else ""
+        if (settings.camera == null) {
+            return Attempt.Failed("No camera paired over Bluetooth. Pair your camera on the Home tab$otherWay.")
+        }
+        if (settings.paused) {
+            return Attempt.Failed("Bluetooth is paused. Resume on the Home tab to wake camera Wi-Fi automatically.")
+        }
+
+        // If BLE is still waking up/searching, wait for it rather than falling back to a dead SSID
+        if (!LinkBus.status.value.connected) {
+            _state.update { it.copy(phase = PhaseState.Connecting, message = "Waiting for camera Bluetooth…") }
+            // The camera may be asleep or switched off (it can still hand over its pictures then), and CamLink leaves such a camera
+            // alone. So ask it to connect anyway, whatever it last heard from the camera, and keep asking: the request is only
+            // heard while the link is waiting for the camera.
+            val deadline = System.currentTimeMillis() + BLUETOOTH_WAIT_MS
+            while (!LinkBus.status.value.connected && System.currentTimeMillis() < deadline) {
+                val ph = LinkBus.status.value.phase
+                if (ph == Phase.Off) return Attempt.Failed("CamLink is turned off. Tap Resume on the Home tab, then try again.")
+                if (ph == Phase.BluetoothOff || ph == Phase.NeedsPermission || ph == Phase.NeedsRepair) {
+                    return Attempt.Failed("Camera Bluetooth isn't active (${ph.title}). Check the Home tab$otherWay.")
+                }
+                LinkBus.wake()
+                delay(500)
+            }
+            if (!LinkBus.status.value.connected) {
+                return Attempt.Failed("The camera didn't answer over Bluetooth. Make sure it is nearby, with its battery in.")
+            }
+        }
+
+        _state.update { it.copy(phase = PhaseState.Connecting, message = "Waking camera Wi-Fi…") }
+        return when (val wifi = LinkBus.acquireWifi { status -> _state.update { it.copy(phase = PhaseState.Connecting, message = status) } }) {
+            is WifiHandoffResult.Joined -> {
+                usedBleHandoff = true
+                _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session…") }
+                when (brand) {
+                    CameraBrand.Canon -> EosConnector.connectOverNetwork(context, wifi.network.network, wifi.network.host, guid(), log = ::log).asAttempt()
+                    CameraBrand.GoPro -> connectGoPro(wifi.network.network)
+                }
+            }
+            is WifiHandoffResult.Failed -> {
+                log("BLE handoff failed: ${wifi.reason}")
+                Attempt.Failed(wifi.reason)
+            }
+        }
+    }
+
+    private fun connectGoPro(network: android.net.Network?): Attempt {
+        // the viewfinder takes the shape of the picture, which depends on the camera's mode
+        val result = GoProConnector.connect(network, onPreviewSize = { w, h -> _state.update { it.copy(coordWidth = w, coordHeight = h) } }, log = ::log)
+        return when (result) {
+            is GoProConnector.Result.Connected -> Attempt.Connected(result.camera)
+            is GoProConnector.Result.Failed -> Attempt.Failed(result.reason)
+        }
+    }
+
+    private suspend fun runConnected(camera: RemoteCamera) {
         try {
             _state.update {
                 it.copy(
                     phase = PhaseState.Connected,
                     message = "",
                     model = camera.model,
-                    props = camera.props.value,
-                    available = camera.available.value,
+                    brand = camera.brand,
                     liveViewOn = camera.liveViewOn,
                 )
             }
+            publish(camera)
             if (CameraPrefs.current.autoTime) {
                 val ok = camera.setClock(System.currentTimeMillis() / 1000)
                 log("clock synced from phone: $ok")
             }
             if (liveViewWanted && !camera.liveViewOn) {
                 val ok = camera.startLiveView()
-                publishProps(camera)
+                publish(camera)
                 _state.update { it.copy(liveViewOn = ok) }
                 log("auto-started live view: $ok")
             }
@@ -483,7 +538,7 @@ object CameraWifiHub {
                 }
 
                 // 3. Stream Live View frame OR run one low-priority thumbnail task
-                if (camera.liveViewOn) {
+                if (camera is EosCamera && camera.liveViewOn) {
                     didWork = true
                     camera.liveViewFrameData()?.let { lv ->
                         BitmapFactory.decodeByteArray(lv.jpeg, 0, lv.jpeg.size)?.let { bitmap ->
@@ -505,18 +560,15 @@ object CameraWifiHub {
                     }
                 }
 
-                // 4. Poll EOS events (property updates + newly shot photos!)
+                // 4. Poll the camera (setting updates + newly shot photos!)
                 val nowNs = System.nanoTime()
-                val pollIntervalNs = if (camera.liveViewOn) 300_000_000L else 1_200_000_000L
+                val pollIntervalNs = if (camera is EosCamera && camera.liveViewOn) 300_000_000L else 1_200_000_000L
                 if (nowNs - lastEventsNs >= pollIntervalNs) {
-                    val added = camera.pollEvents()
-                    publishProps(camera)
-                    for (ev in added) {
-                        val item = camera.getObjectInfo(ev.handle, ev.sizeBytes)
-                        if (item != null && item.isMedia) {
-                            log("new shot detected on camera: ${item.filename} (${item.kind.badge}, ${item.sizeBytes} B)")
-                            _newPhotos.tryEmit(item)
-                        }
+                    val added = camera.poll()
+                    publish(camera)
+                    for (item in added) {
+                        log("new shot detected on camera: ${item.filename} (${item.kind.badge}, ${item.sizeBytes} B)")
+                        _newPhotos.tryEmit(item)
                     }
                     lastEventsNs = nowNs
                 }

@@ -1,10 +1,10 @@
 package com.naryzach.camlink.sync
 
 import android.content.Context
+import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
-import com.naryzach.camlink.eos.EosCamera
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.link.LinkBus
 import kotlinx.coroutines.CoroutineScope
@@ -32,9 +32,9 @@ data class AutoBackupUiState(
 )
 
 /**
- * Pulls untouched full-quality originals (.CR3, .JPG, .HIF, .MP4) straight from the camera over 5 GHz Wi-Fi
+ * Pulls untouched full-quality originals (.CR3, .JPG, .HIF, .MP4, .GPR) straight from the camera over its Wi-Fi
  * and queues/uploads them to the user's SFTP server:
- * 1. Automatically as you shoot (listening to EOS ObjectAdded events on the shared [CameraWifiHub]).
+ * 1. Automatically as you shoot (listening to new files on the shared [CameraWifiHub]).
  * 2. On-demand full-card catch-up ("Back up entire card in full quality"), skipping anything already backed up.
  */
 object AutoBackupController {
@@ -165,7 +165,7 @@ object AutoBackupController {
 
     private fun pullOneOriginal(
         context: Context,
-        camera: EosCamera,
+        camera: RemoteCamera,
         item: CameraMediaItem,
         index: Int,
         total: Int,
@@ -185,7 +185,7 @@ object AutoBackupController {
         val tmpFile = File(tmpDir, item.filename)
         val ok = try {
             FileOutputStream(tmpFile).use { fos ->
-                camera.downloadObject(item.handle, item.sizeBytes, fos) { done, size ->
+                camera.download(item, fos) { done, size ->
                     _ui.update { s -> s.copy(bytesDone = done, bytesTotal = size) }
                 }
             }
@@ -197,15 +197,9 @@ object AutoBackupController {
             tmpFile.delete()
             return false
         }
-        val thumb = runCatching { camera.getThumbnail(item.handle) }.getOrNull()
-        val mime = when (item.kind) {
-            MediaKind.Jpeg -> "image/jpeg"
-            MediaKind.Heif -> "image/heif"
-            MediaKind.Video -> "video/mp4"
-            else -> "application/octet-stream"
-        }
+        val thumb = runCatching { camera.thumbnail(item) }.getOrNull()
         val badge = if (item.kind == MediaKind.Raw) "RAW" else item.kind.badge
-        val staged = PhotoStore.stageForBackup(context, tmpFile, item.filename, mime, badge, item.epochSeconds, thumb)
+        val staged = PhotoStore.stageForBackup(context, tmpFile, item.filename, item.mimeType, badge, item.epochSeconds, thumb)
         if (staged == null) {
             tmpFile.delete()
             return false

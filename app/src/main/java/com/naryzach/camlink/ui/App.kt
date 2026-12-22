@@ -72,9 +72,9 @@ fun CamLinkRoot() {
         when {
             settings.camera == null -> Toast.makeText(context, "Pair a camera first", Toast.LENGTH_SHORT).show()
             settings.paused -> Toast.makeText(context, "CamLink is paused. Resume on the Home tab.", Toast.LENGTH_SHORT).show()
-            status.phase == Phase.Asleep -> {
+            status.phase.resting -> {
                 // the service wakes the camera and takes the shot once it answers
-                Toast.makeText(context, "Waking the camera, then taking the photo…", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Waking the camera, then pressing the shutter…", Toast.LENGTH_SHORT).show()
                 LinkService.send(context, LinkService.ACTION_SHOOT)
             }
             !status.connected -> Toast.makeText(context, "Camera not connected", Toast.LENGTH_SHORT).show()

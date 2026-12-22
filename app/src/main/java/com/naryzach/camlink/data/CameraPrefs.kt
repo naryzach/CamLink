@@ -2,12 +2,15 @@ package com.naryzach.camlink.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.canon.PhoneIdentity
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
-/** The camera this phone is paired with. */
+/** A camera this phone is paired with. */
 data class SavedCamera(
     /** Bluetooth address, upper case. */
     val address: String,
@@ -16,8 +19,9 @@ data class SavedCamera(
     val associationId: Int,
     /** The 16 random bytes that tell the camera which phone this is (hex). Never changes for a pairing. */
     val idHex: String,
-    /** True once the camera has shown its "pair with this phone?" prompt and the user pressed OK. */
+    /** True once the camera has shown its "pair with this phone?" prompt and the user pressed OK (GoPro: once it has answered us). */
     val paired: Boolean,
+    val brand: CameraBrand = CameraBrand.Canon,
 ) {
     fun identity(): PhoneIdentity = PhoneIdentity.fromId(Hex.decode(idHex))
 }
@@ -25,7 +29,10 @@ data class SavedCamera(
 data class Settings(
     /** The user's switch: connect to the camera and send location whenever possible. */
     val keepOn: Boolean = false,
+    /** The camera in use: the one CamLink connects to. */
     val camera: SavedCamera? = null,
+    /** Other paired cameras, waiting to be switched to. */
+    val otherCameras: List<SavedCamera> = emptyList(),
     val intervalSec: Int = 10,
     /** True = GPS (accurate, more battery); false = the phone's balanced mode (Wi-Fi/cell when it can). */
     val precise: Boolean = true,
@@ -47,8 +54,58 @@ data class Settings(
     /** How RAW (.CR3) photos are saved when downloaded: "jpeg" (convert to full-res JPEG), "raw" (keep CR3), or "both". */
     val downloadMode: String = "jpeg",
 ) {
+    /** Every paired camera, the one in use first. */
+    val allCameras: List<SavedCamera> get() = listOfNotNull(camera) + otherCameras
+
+    /** Whether the location settings and permissions matter. Assumed so until a camera is paired. */
+    val wantsLocation: Boolean get() = allCameras.isEmpty() || allCameras.any { it.brand.takesLocation }
+
+    /** Whether what only a Canon has (its RAW files, EOS Utility) is worth showing. */
+    val hasCanon: Boolean get() = allCameras.isEmpty() || allCameras.any { it.brand == CameraBrand.Canon }
+
+    /** Makes [next] the camera in use and keeps the one it replaces. A camera is in the list only once, so pairing one again replaces its old entry. */
+    fun withCamera(next: SavedCamera): Settings =
+        copy(camera = next, otherCameras = (listOfNotNull(camera) + otherCameras).filterNot { it.address == next.address })
+
+    /** Removes the camera at [address]. If it was the one in use, the next saved camera takes over. */
+    fun withoutCamera(address: String): Settings {
+        val rest = otherCameras.filterNot { it.address == address }
+        return if (camera?.address != address) copy(otherCameras = rest) else copy(camera = rest.firstOrNull(), otherCameras = rest.drop(1))
+    }
+
     companion object {
         val INTERVALS = listOf(5, 10, 30, 60)
+    }
+}
+
+/** Reads and writes the list of cameras that are not in use. The one in use keeps its own keys, which older versions of CamLink also read. */
+object SavedCameras {
+    fun encode(cameras: List<SavedCamera>): String = JSONArray().apply {
+        for (c in cameras) {
+            put(
+                JSONObject()
+                    .put("address", c.address).put("name", c.name).put("association", c.associationId)
+                    .put("id", c.idHex).put("paired", c.paired).put("brand", c.brand.key),
+            )
+        }
+    }.toString()
+
+    /** Skips entries it cannot read rather than losing the whole list. */
+    fun decode(text: String): List<SavedCamera> {
+        val array = runCatching { JSONArray(text) }.getOrNull() ?: return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            runCatching {
+                val o = array.getJSONObject(i)
+                SavedCamera(
+                    address = o.getString("address"),
+                    name = o.getString("name"),
+                    associationId = o.getInt("association"),
+                    idHex = o.getString("id"),
+                    paired = o.getBoolean("paired"),
+                    brand = CameraBrand.of(o.optString("brand")),
+                )
+            }.getOrNull()
+        }
     }
 }
 
@@ -79,18 +136,21 @@ object CameraPrefs {
 
     private fun read(): Settings {
         val address = prefs.getString("camera_address", null)
+        val brand = CameraBrand.of(prefs.getString("camera_brand", null))
         val camera = address?.let {
             SavedCamera(
                 address = it,
-                name = prefs.getString("camera_name", null) ?: "Canon camera",
+                name = prefs.getString("camera_name", null) ?: brand.defaultName,
                 associationId = prefs.getInt("camera_association", -1),
                 idHex = prefs.getString("camera_id", null) ?: return@let null,
                 paired = prefs.getBoolean("camera_paired", false),
+                brand = brand,
             )
         }
         return Settings(
             keepOn = prefs.getBoolean("keep_on", false),
             camera = camera,
+            otherCameras = SavedCameras.decode(prefs.getString("other_cameras", "") ?: ""),
             intervalSec = prefs.getInt("interval_sec", 10).takeIf { it in Settings.INTERVALS } ?: 10,
             precise = prefs.getBoolean("precise", true),
             buzz = prefs.getBoolean("buzz", true),
@@ -120,15 +180,18 @@ object CameraPrefs {
             putBoolean("init_path", s.initPath)
             putString("download_mode", s.downloadMode)
             remove("idle_minutes") // from the app's own sleep timer, replaced by listening to the camera
+            putString("other_cameras", SavedCameras.encode(s.otherCameras))
             val camera = s.camera
             if (camera == null) {
                 remove("camera_address"); remove("camera_name"); remove("camera_association"); remove("camera_id"); remove("camera_paired")
+                remove("camera_brand")
             } else {
                 putString("camera_address", camera.address)
                 putString("camera_name", camera.name)
                 putInt("camera_association", camera.associationId)
                 putString("camera_id", camera.idHex)
                 putBoolean("camera_paired", camera.paired)
+                putString("camera_brand", camera.brand.key)
             }
         }.apply()
     }

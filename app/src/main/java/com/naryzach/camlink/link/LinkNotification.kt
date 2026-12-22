@@ -19,7 +19,7 @@ import com.naryzach.camlink.data.CameraPrefs
 class LinkNotification(private val context: Context) {
     init {
         val channel = NotificationChannel(CHANNEL_ID, "Camera link", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Shows that the phone is connected to your camera and sharing its location"
+            description = "Shows that the phone is connected to your camera, and when it is sharing its location"
             setShowBadge(false)
         }
         context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -37,8 +37,8 @@ class LinkNotification(private val context: Context) {
         )
         val settings = CameraPrefs.current
         val camera = settings.camera?.name
-        val asleep = !settings.paused && status.phase == Phase.Asleep
-        // while the camera sleeps the button connects anyway, which is what the Resume action does
+        val asleep = !settings.paused && status.phase.resting
+        // while the camera sleeps or is off the button connects anyway, which is what the Resume action does
         val paused = settings.paused || asleep
         val text = when {
             settings.paused -> "Paused" + (camera?.let { " · $it" } ?: "")
@@ -56,7 +56,7 @@ class LinkNotification(private val context: Context) {
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            // camera asleep: "Wake" connects now (the same action as Resume); paused: "Resume"; otherwise "Pause"
+            // camera asleep or off: "Wake" connects now (the same action as Resume); paused: "Resume"; otherwise "Pause"
             .addAction(
                 0,
                 when {

@@ -33,7 +33,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,11 +50,13 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.Settings
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.link.GeoText
+import com.naryzach.camlink.link.CameraPairing
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
 import com.naryzach.camlink.link.Phase
@@ -79,6 +83,8 @@ fun HomeTab(
     val context = LocalContext.current
     val now = rememberNow()
 
+    val goPro = settings.camera?.brand == CameraBrand.GoPro
+    val links = if (goPro) "Bluetooth" else "Bluetooth & GPS"
     val wifiActive = wifiHub.phase == CameraWifiHub.PhaseState.Connected
     val shutterReady = status.connected && !settings.paused
     val backedUpCount = remember(savedPhotos) { savedPhotos.count { it.isBackedUp } }
@@ -101,7 +107,7 @@ fun HomeTab(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(Icons.Filled.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer, modifier = Modifier.size(14.dp))
-                    Text("5 GHz Wi-Fi", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, maxLines = 1)
+                    Text(if (goPro) "Camera Wi-Fi" else "5 GHz Wi-Fi", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onPrimaryContainer, maxLines = 1)
                 }
             }
         }
@@ -115,10 +121,11 @@ fun HomeTab(
                 icon = Icons.Filled.PhotoCamera,
                 title = "Shutter",
                 subtitle = when {
-                    shutterReady -> "Tap to take photo"
+                    shutterReady -> if (goPro) "Tap to shoot or stop" else "Tap to take photo"
                     settings.paused -> "Paused"
                     settings.camera != null && !settings.keepOn -> "Off"
                     status.phase == Phase.Asleep -> "Asleep: tap to wake"
+                    status.phase == Phase.SwitchedOff -> "Camera is off"
                     else -> "Waiting for camera"
                 },
                 highlighted = shutterReady,
@@ -137,7 +144,7 @@ fun HomeTab(
 
         // a camera that no longer knows this phone has to be paired again: reconnecting to it cannot work
         if (settings.camera == null || status.phase == Phase.NeedsRepair) {
-            PairCard(onPair = p.pairCamera)
+            PairCard(settings.camera?.brand ?: CameraBrand.Canon, onPair = p.pairCamera)
         } else {
             Section("Shooting & background") {
                 // a paired camera is simply connected whenever it is awake; the one control is stopping that and starting it again
@@ -145,19 +152,19 @@ fun HomeTab(
                     Button(
                         onClick = { if (settings.keepOn) LinkService.send(context, LinkService.ACTION_RESUME) else p.turnOn() },
                         modifier = Modifier.fillMaxWidth().height(44.dp),
-                    ) { Text("Resume Bluetooth & GPS", maxLines = 1) }
+                    ) { Text("Resume $links", maxLines = 1) }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (status.phase == Phase.Asleep) {
+                        if (status.phase.resting) {
                             Button(
                                 onClick = { LinkService.send(context, LinkService.ACTION_RESUME) },
                                 modifier = Modifier.weight(1f).height(44.dp),
-                            ) { Text("Wake camera", maxLines = 1) }
+                            ) { Text(if (status.phase == Phase.SwitchedOff) "Connect anyway" else "Wake camera", maxLines = 1) }
                         }
                         OutlinedButton(
                             onClick = { LinkService.send(context, LinkService.ACTION_PAUSE) },
                             modifier = Modifier.weight(1f).height(44.dp),
-                        ) { Text(if (status.phase == Phase.Asleep) "Pause" else "Pause Bluetooth & GPS", maxLines = 1) }
+                        ) { Text(if (status.phase.resting) "Pause" else "Pause $links", maxLines = 1) }
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -167,7 +174,8 @@ fun HomeTab(
                         if (syncConfig.autoBackupWhileShooting)
                             autoUi.statusMessage.ifEmpty { "Backing up full-quality originals to ${syncConfig.host}" }
                         else
-                            "Pulls every full-quality shot to ${syncConfig.host} as you shoot.",
+                            "Pulls every full-quality shot to ${syncConfig.host} as you shoot." +
+                                if (goPro) " Keeps the GoPro awake with its Wi-Fi on, which drains its battery faster." else "",
                         syncConfig.autoBackupWhileShooting,
                     ) { AutoBackupController.setLiveAutoBackup(context, it) }
                 } else {
@@ -189,7 +197,7 @@ fun HomeTab(
             }
         }
 
-        if (!p.state.complete) {
+        if (!p.state.complete(settings.wantsLocation)) {
             Card(
                 Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -197,7 +205,8 @@ fun HomeTab(
             ) {
                 Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Finish setup (${p.state.doneCount}/${PermState.TOTAL}) for background GPS.",
+                        "Finish setup (${p.state.done(settings.wantsLocation)}/${p.state.total(settings.wantsLocation)}) " +
+                            if (settings.wantsLocation) "for background GPS." else "to stay connected in the background.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                         modifier = Modifier.weight(1f),
@@ -267,12 +276,30 @@ private fun StatusCard(settings: Settings, phase: Phase, detail: String, lastSen
                 Text(shownPhase.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             settings.camera?.let {
-                Text(it.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        it.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (settings.otherCameras.isNotEmpty()) {
+                        val context = LocalContext.current
+                        MenuPill(
+                            label = "Switch",
+                            options = settings.allCameras.map { c -> c.name },
+                            selectedIndex = 0,
+                            onSelect = { i -> CameraPairing.use(context, settings.allCameras[i]) },
+                        )
+                    }
+                }
             }
             if (shownDetail.isNotEmpty()) {
                 Text(shownDetail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (lastSent != null && settings.camera != null && shownPhase != Phase.Paused) {
+            if (lastSent != null && settings.camera?.brand?.takesLocation == true && shownPhase != Phase.Paused) {
                 Spacer(Modifier.height(2.dp))
                 Text(GeoText.position(lastSent.latitude, lastSent.longitude), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 val accuracy = lastSent.accuracyM?.let { " · ±${it.toInt()} m" }.orEmpty()
@@ -292,20 +319,35 @@ private fun dotColor(phase: Phase): Color = when (phase) {
     Phase.Connected, Phase.WaitingForFix -> Color(0xFF3F8EDB)
     Phase.ConfirmOnCamera, Phase.Searching, Phase.Waiting, Phase.Connecting -> Color(0xFFE0A100)
     Phase.BluetoothOff, Phase.NeedsPermission, Phase.NeedsRepair -> MaterialTheme.colorScheme.error
-    Phase.Off, Phase.NoCamera, Phase.Paused, Phase.Asleep -> MaterialTheme.colorScheme.outline
+    Phase.Off, Phase.NoCamera, Phase.Paused, Phase.Asleep, Phase.SwitchedOff -> MaterialTheme.colorScheme.outline
 }
 
 @Composable
-private fun PairCard(onPair: () -> Unit) {
+private fun PairCard(first: CameraBrand, onPair: (CameraBrand) -> Unit) {
+    var brand by rememberSaveable(first) { mutableStateOf(first) }
     Section("Pair your camera") {
+        SegmentedBar(
+            options = CameraBrand.entries.map { it.label },
+            selectedIndex = brand.ordinal,
+            onSelect = { brand = CameraBrand.entries[it] },
+        )
         Text(
-            "1. On the camera, open Menu → Wireless → Bluetooth settings → Pairing.\n" +
-                "2. Close Canon Camera Connect if it is open.\n" +
-                "3. Tap Pair camera below, pick your camera, and press OK on the camera.",
+            when (brand) {
+                CameraBrand.Canon ->
+                    "1. On the camera, open Menu → Wireless → Bluetooth settings → Pairing.\n" +
+                        "2. Close Canon Camera Connect if it is open.\n" +
+                        "3. Tap Pair camera below, pick your camera, and press OK on the camera."
+                CameraBrand.GoPro ->
+                    "1. On the GoPro (HERO9 Black or newer), swipe down, then open Preferences → Connections → Connect Device → " +
+                        "GoPro Quik App. The names differ a little between models.\n" +
+                        "2. Close GoPro Quik on this phone if it is open.\n" +
+                        "3. Tap Pair camera below and pick your GoPro.\n\n" +
+                        "A GoPro does not take the phone's location, so there is no geotagging with it."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        FilledTonalButton(onClick = onPair, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+        FilledTonalButton(onClick = { onPair(brand) }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
             Text("Pair camera", maxLines = 1)
         }
     }

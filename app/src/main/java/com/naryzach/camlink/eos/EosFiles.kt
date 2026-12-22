@@ -14,8 +14,12 @@ data class CameraStorage(
 enum class MediaKind(val badge: String) {
     Jpeg("JPG"),
     Raw("CR3"),
+    /** A GoPro's RAW photo (a kind of DNG). */
+    RawGpr("GPR"),
     Heif("HIF"),
     Video("MP4"),
+    /** A GoPro MAX's unstitched all-round video. */
+    Video360("360"),
     Other("FILE"),
 }
 
@@ -28,6 +32,8 @@ data class CameraMediaItem(
     val parentHandle: Int,
     val filename: String,
     val epochSeconds: Long,
+    /** Folder and name on the card, for cameras that find files by name (GoPro). Empty on a Canon, which goes by [handle]. */
+    val path: String = "",
 ) {
     val isFolder: Boolean get() = format == FORMAT_FOLDER
 
@@ -38,9 +44,23 @@ data class CameraMediaItem(
                 upper.endsWith(".CR3") || upper.endsWith(".CR2") || format == FORMAT_CR3 || format == FORMAT_CR2 -> MediaKind.Raw
                 upper.endsWith(".JPG") || upper.endsWith(".JPEG") || format == FORMAT_JPEG -> MediaKind.Jpeg
                 upper.endsWith(".HIF") || upper.endsWith(".HEIF") -> MediaKind.Heif
+                upper.endsWith(".GPR") -> MediaKind.RawGpr
+                upper.endsWith(".360") -> MediaKind.Video360
                 upper.endsWith(".MP4") || upper.endsWith(".MOV") || format == FORMAT_MP4 -> MediaKind.Video
                 else -> MediaKind.Other
             }
+        }
+
+    val isVideo: Boolean get() = kind == MediaKind.Video || kind == MediaKind.Video360
+
+    /** The type Android's gallery and the backup file it under. */
+    val mimeType: String
+        get() = when (kind) {
+            MediaKind.Jpeg -> "image/jpeg"
+            MediaKind.Heif -> "image/heif"
+            MediaKind.Video -> "video/mp4"
+            // RAW and 360 files go to Downloads: the gallery cannot show them, and would rename them
+            MediaKind.Raw, MediaKind.RawGpr, MediaKind.Video360, MediaKind.Other -> "application/octet-stream"
         }
 
     val isMedia: Boolean get() = !isFolder && kind != MediaKind.Other

@@ -7,7 +7,6 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
-import com.naryzach.camlink.canon.CameraAdvert
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -23,10 +22,10 @@ private const val RETRY_SCAN_MS = 35_000L
 
 /**
  * Listens for one camera's advertisements and gives the maker's data of each. Listening sends nothing to the camera, so it cannot wake it.
- * Needs the BLUETOOTH_SCAN permission (the caller checks it).
+ * Needs the BLUETOOTH_SCAN permission (the caller checks it). [companyIds] are the Bluetooth company ids the maker's data may be filed under.
  */
 @SuppressLint("MissingPermission")
-fun Context.cameraAdvertisements(address: String, log: (String) -> Unit = {}): Flow<ByteArray> = callbackFlow {
+fun Context.cameraAdvertisements(address: String, companyIds: List<Int>, log: (String) -> Unit = {}): Flow<ByteArray> = callbackFlow {
     val scanner = getSystemService(BluetoothManager::class.java)?.adapter?.bluetoothLeScanner
     if (scanner == null) {
         log("cannot listen for the camera: no Bluetooth scanner")
@@ -36,7 +35,8 @@ fun Context.cameraAdvertisements(address: String, log: (String) -> Unit = {}): F
     var failed = false
     val callback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            result.scanRecord?.getManufacturerSpecificData(CameraAdvert.COMPANY_ID)?.let { trySend(it) }
+            val record = result.scanRecord ?: return
+            companyIds.firstNotNullOfOrNull { record.getManufacturerSpecificData(it) }?.let { trySend(it) }
         }
 
         override fun onScanFailed(errorCode: Int) {

@@ -84,20 +84,21 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.Eos
 import com.naryzach.camlink.eos.EosValues
 import com.naryzach.camlink.eos.LiveController
 import kotlinx.coroutines.delay
 
-private val StudioBg = Color(0xFF0E1014)
-private val StudioSurface = Color(0xFF181B22)
-private val StudioTile = Color(0xFF222630)
-private val StudioBorder = Color(0xFF2F3542)
-private val StudioAccent = Color(0xFFF5A623)
-private val StudioFocusOk = Color(0xFF34D399)
-private val StudioText = Color(0xFFF3F5F8)
-private val StudioMuted = Color(0xFF9AA3B2)
+internal val StudioBg = Color(0xFF0E1014)
+internal val StudioSurface = Color(0xFF181B22)
+internal val StudioTile = Color(0xFF222630)
+internal val StudioBorder = Color(0xFF2F3542)
+internal val StudioAccent = Color(0xFFF5A623)
+internal val StudioFocusOk = Color(0xFF34D399)
+internal val StudioText = Color(0xFFF3F5F8)
+internal val StudioMuted = Color(0xFF9AA3B2)
 
 private data class CameraControl(val title: String, val prop: Int, val shortTitle: String = title)
 
@@ -156,6 +157,7 @@ private val CAMERA_CONTROLS = listOf(
 fun LiveScreen(onClose: () -> Unit) {
     val ui by LiveController.ui.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val canon = ui.brand == CameraBrand.Canon
     var proMode by rememberSaveable { mutableStateOf(false) }
     var proGroup by rememberSaveable { mutableStateOf(ProGroup.Exposure) }
     var showGrid by rememberSaveable { mutableStateOf(true) }
@@ -223,7 +225,11 @@ fun LiveScreen(onClose: () -> Unit) {
                                     fontWeight = FontWeight.SemiBold,
                                 )
                                 Text(
-                                    "Make sure your camera is awake on the shooting screen. You can keep waiting for automatic Wi-Fi, or switch to a manual EOS Utility connection.",
+                                    if (canon) {
+                                        "Make sure your camera is awake on the shooting screen. You can keep waiting for automatic Wi-Fi, or switch to a manual EOS Utility connection."
+                                    } else {
+                                        "Make sure the GoPro is on, close to the phone, and has no menu open."
+                                    },
                                     color = StudioMuted,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
@@ -232,7 +238,7 @@ fun LiveScreen(onClose: () -> Unit) {
                                         onClick = { snoozeCount++ },
                                         modifier = Modifier.weight(1f).height(42.dp),
                                     ) { Text("Keep waiting", color = StudioText, maxLines = 1) }
-                                    Button(
+                                    if (canon) Button(
                                         onClick = { showEosDialog = true },
                                         colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
                                         modifier = Modifier.weight(1f).height(42.dp),
@@ -264,7 +270,7 @@ fun LiveScreen(onClose: () -> Unit) {
                             colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
                             modifier = Modifier.fillMaxWidth().height(48.dp),
                         ) { Text("Try again", fontWeight = FontWeight.SemiBold) }
-                        OutlinedButton(
+                        if (canon) OutlinedButton(
                             onClick = { showEosDialog = true },
                             modifier = Modifier.fillMaxWidth().height(44.dp),
                         ) { Text("Connect via EOS Utility Wi-Fi…", color = StudioText, maxLines = 1) }
@@ -272,7 +278,9 @@ fun LiveScreen(onClose: () -> Unit) {
                 }
             }
 
-            LiveController.Phase.Connected -> {
+            LiveController.Phase.Connected -> if (!canon) {
+                GoProLive(ui, showGrid = showGrid, onToggleGrid = { showGrid = !showGrid })
+            } else {
                 Column(
                     Modifier
                         .fillMaxSize()
@@ -405,8 +413,9 @@ private fun TopHudBar(
                 }
             }
             val subParts = buildList {
+                ui.goPro?.let { addAll(goProSummary(it)) }
                 ui.props[Eos.PROP_AVAILABLE_SHOTS]?.takeIf { it > 0 }?.let { add("$it shots left") }
-                if (ui.shots > 0) add("${ui.shots} taken")
+                if (ui.shots > 0 && ui.goPro == null) add("${ui.shots} taken")
             }
             if (subParts.isNotEmpty()) {
                 Text(subParts.joinToString(" · "), color = StudioMuted, fontSize = 11.sp, maxLines = 1)
@@ -414,7 +423,7 @@ private fun TopHudBar(
         }
 
         // Sleek Simple / Pro pill toggle
-        Row(
+        if (ui.brand == CameraBrand.Canon) Row(
             Modifier
                 .clip(RoundedCornerShape(20.dp))
                 .background(StudioSurface)
@@ -721,7 +730,7 @@ private fun ActionDock(
 }
 
 @Composable
-private fun DockButton(label: String, active: Boolean, onClick: () -> Unit, icon: @Composable () -> Unit) {
+internal fun DockButton(label: String, active: Boolean, onClick: () -> Unit, icon: @Composable () -> Unit) {
     Column(
         Modifier
             .width(52.dp)

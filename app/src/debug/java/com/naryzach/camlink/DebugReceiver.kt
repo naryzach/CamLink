@@ -3,8 +3,10 @@ package com.naryzach.camlink
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.Hex
+import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
@@ -33,7 +35,7 @@ class DebugReceiver : BroadcastReceiver() {
             "hubprobe" -> {
                 val app = context.applicationContext
                 com.naryzach.camlink.eos.CameraWifiHub.acquire(app, com.naryzach.camlink.eos.CameraWifiHub.Consumer.LiveView, autoStartLiveView = true)
-                com.naryzach.camlink.eos.CameraWifiHub.enqueue { cam ->
+                com.naryzach.camlink.eos.CameraWifiHub.enqueueEos { cam ->
                     val sb = StringBuilder()
                     sb.appendLine("MODEL=${cam.model}")
                     if (!cam.liveViewOn) cam.startLiveView()
@@ -102,6 +104,16 @@ class DebugReceiver : BroadcastReceiver() {
             "pause" -> LinkService.send(context, LinkService.ACTION_PAUSE)
             "resume" -> LinkService.send(context, LinkService.ACTION_RESUME)
             "wake" -> LinkBus.wake()
+            // a pretend GoPro on a computer instead of a real one: --es host 192.168.1.20:8080, or no host to go back to real cameras.
+            // With --ez save true it is also added as a paired camera and put in use, which the screens need (meant for an emulator).
+            "gopro" -> {
+                com.naryzach.camlink.gopro.GoProConnector.pretendHost = intent.getStringExtra("host")
+                if (intent.getBooleanExtra("save", false)) {
+                    CameraPrefs.update {
+                        it.withCamera(SavedCamera("02:00:00:00:00:01", "Pretend GoPro", -1, "00".repeat(16), paired = true, brand = CameraBrand.GoPro))
+                    }
+                }
+            }
             "photosopen" -> com.naryzach.camlink.eos.PhotosController.connect(context.applicationContext)
             "photosleave" -> com.naryzach.camlink.eos.PhotosController.leave()
             "on" -> {

@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.SavedPhoto
@@ -125,7 +126,7 @@ fun PhotosTab() {
             1 -> SavedPhotosGrid(
                 photos = onPhonePhotos,
                 emptyTitle = "No photos on phone yet",
-                emptyHint = "Connect on the Camera tab to browse your SD cards and download JPEGs, original RAW (.CR3) files, or both.",
+                emptyHint = "Connect on the Camera tab to browse your SD cards and download photos, original RAW files, and videos.",
             )
             else -> NasPhotosSection()
         }
@@ -137,6 +138,8 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     val context = LocalContext.current
     val ui by PhotosController.ui.collectAsStateWithLifecycle()
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
+    // EOS Utility and choosing how to save a CR3 make no sense with a GoPro
+    val canon = settings.camera?.brand != CameraBrand.GoPro
     var selectedHandles by remember { mutableStateOf(emptySet<Int>()) }
     var inspecting by remember { mutableStateOf<CameraMediaItem?>(null) }
     var showSlowPrompt by remember { mutableStateOf(false) }
@@ -165,7 +168,11 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Browse your camera's cards", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Connects automatically over 5 GHz Wi-Fi (or direct Wi-Fi from Settings) to browse SD1/SD2 and download JPEGs, original RAW (.CR3) files, or both.",
+                        if (canon) {
+                            "Connects automatically over 5 GHz Wi-Fi (or direct Wi-Fi from Settings) to browse SD1/SD2 and download JPEGs, original RAW (.CR3) files, or both."
+                        } else {
+                            "Connects automatically over the GoPro's own Wi-Fi to browse its card and download videos and photos."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -192,7 +199,11 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                     }
                     if (showSlowPrompt) {
                         Text(
-                            "Taking longer than usual? Keep waiting for automatic camera Wi-Fi, or switch to a manual EOS Utility connection.",
+                            if (canon) {
+                                "Taking longer than usual? Keep waiting for automatic camera Wi-Fi, or switch to a manual EOS Utility connection."
+                            } else {
+                                "Taking longer than usual? Make sure the GoPro is on, close to the phone, and has no menu open."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -201,7 +212,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                                 onClick = { snoozeCount++ },
                                 modifier = Modifier.weight(1f).height(42.dp),
                             ) { Text("Keep waiting", maxLines = 1) }
-                            FilledTonalButton(
+                            if (canon) FilledTonalButton(
                                 onClick = { showEosDialog = true },
                                 modifier = Modifier.weight(1f).height(42.dp),
                             ) { Text("EOS Utility…", maxLines = 1) }
@@ -228,7 +239,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                     ) {
                         Text("Try again", maxLines = 1)
                     }
-                    OutlinedButton(
+                    if (canon) OutlinedButton(
                         onClick = { showEosDialog = true },
                         modifier = Modifier.fillMaxWidth().height(44.dp),
                     ) {
@@ -254,7 +265,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                     )
                 }
                 val modeIdx = RAW_MODES.indexOfFirst { it.first == settings.downloadMode }.coerceAtLeast(0)
-                MenuPill(
+                if (canon) MenuPill(
                     label = RAW_PILLS[modeIdx],
                     options = RAW_MENU,
                     selectedIndex = modeIdx,
@@ -412,7 +423,7 @@ private fun CameraPhotoTile(
             Image(bitmap = bmp!!, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
             Icon(
-                if (item.kind == MediaKind.Video) Icons.Filled.Videocam else Icons.Filled.Photo,
+                if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Photo,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                 modifier = Modifier.align(Alignment.Center).size(26.dp),
@@ -491,7 +502,7 @@ private fun CameraViewer(
                     in onPhone -> "On phone"
                     else -> ""
                 }
-                listOf(item.kind.badge, formatSize(item.sizeBytes), whenText(item.epochSeconds), where).filter { it.isNotEmpty() }.joinToString(" · ")
+                listOf(item.kind.badge, if (item.sizeBytes > 0) formatSize(item.sizeBytes) else "", whenText(item.epochSeconds), where).filter { it.isNotEmpty() }.joinToString(" · ")
             }.orEmpty()
         },
         onDismiss = onDismiss,
@@ -532,7 +543,7 @@ private fun CameraViewer(
         } else {
             CircularProgressIndicator(color = Color.White)
         }
-        if (item.kind == MediaKind.Video) Icon(Icons.Filled.Videocam, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(56.dp))
+        if (item.isVideo) Icon(Icons.Filled.Videocam, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(56.dp))
     }
 }
 

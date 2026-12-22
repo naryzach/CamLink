@@ -1,8 +1,10 @@
 # CamLink
 
-An open, lightweight Android app (Kotlin + Jetpack Compose) replacing Canon Camera Connect for Canon EOS cameras—built and verified end-to-end against a **Canon EOS R6 Mark II (firmware 1.7.0)**.
+An open, lightweight Android app (Kotlin + Jetpack Compose) replacing Canon Camera Connect for Canon EOS cameras—built and verified end-to-end against a **Canon EOS R6 Mark II (firmware 1.7.0)**. It also works with **GoPro** cameras through GoPro's published [Open GoPro](https://gopro.github.io/OpenGoPro/) API; see [GoPro cameras](#gopro-cameras) for what that covers.
 
 ## Features
+
+The list below describes the Canon side. What a GoPro shares with it, and what it does not, is under [GoPro cameras](#gopro-cameras).
 
 - **Always-on BLE GPS Geotagging & Remote Shutter**
   - Automatic background reconnect when the camera wakes up (Android Companion Device Manager + foreground service).
@@ -29,9 +31,29 @@ An open, lightweight Android app (Kotlin + Jetpack Compose) replacing Canon Came
   - **Back up entire card:** One-tap catch-up for all un-backed-up originals across the camera's SD cards (with remote NAS deduplication so files already on the NAS are never re-uploaded).
   - Android Keystore AES-256-GCM credential encryption, Password or SSH private key auth (with 1-tap key file import), TOFU SHA-256 host-key pinning, and atomic `.part` → final uploads.
 
+## GoPro cameras
+
+Written against GoPro's documentation for the **HERO9 Black (firmware 1.70 or newer), HERO10, HERO11, HERO11 Mini, HERO12, HERO13, MAX 2, LIT HERO and MISSION 1** families. **Not yet tried on a real GoPro**: it has been tested with a pretend camera that follows those documents.
+
+| | Canon EOS | GoPro |
+|---|---|---|
+| Always-on Bluetooth link, reconnect when the camera wakes | yes | yes |
+| Shutter from the Home tab and the home-screen widget | photo | photo, or start/stop a recording |
+| GPS geotagging | yes | **no**: GoPro's API has no way to send the phone's location |
+| Camera Wi-Fi switched on over Bluetooth and joined automatically | yes | yes |
+| Live View | with focus, zoom steps and exposure settings | video preview, Video/Photo/Time lapse, zoom, recording time |
+| Photos: browse, view, download, delete | yes | yes, including bursts, `.360` and (where the camera hands them out) `.GPR` RAW files |
+| Auto-backup while shooting | yes | yes, but it keeps the GoPro awake with its Wi-Fi on, which drains the battery faster |
+| Camera clock set from the phone | yes | yes |
+
+- **Pairing:** on the GoPro, swipe down and open *Preferences → Connections → Connect Device → GoPro Quik App* (names differ a little between models). Close GoPro Quik on the phone, then choose **GoPro** under **Pair your camera** and tap **Pair camera**.
+- **Several cameras:** pair as many as you like. CamLink connects to one at a time; pick it with **Switch** on the Home tab or **Use** in Settings. The others stay paired.
+- **Asleep or off:** switching a GoPro off with its button is the same as sleep. It can be woken over Bluetooth for about 8 hours after that; later, or after its battery was out, switch it on by hand.
+- **Preview port:** GoPro sends the preview to UDP port 8554. If GoPro Quik is running it may hold that port; close it.
+
 ## Protocol & Reverse-Engineering Documentation
 
-All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 container, and Android networking findings are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**.
+All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 container, and Android networking findings are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**, with a [section on GoPro](docs/PROTOCOL.md#8-gopro).
 
 ## Architecture Overview
 
@@ -39,6 +61,8 @@ All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 contai
 |---|---|
 | `com.naryzach.camlink.ble` | Android BLE GATT transport & bonding helper |
 | `com.naryzach.camlink.canon` | Canon BLE protocol (`CanonProtocol`, `CanonSession`, `CanonGeo`, `WifiHandoff`) |
+| `com.naryzach.camlink.camera` | What every make has in common: `CameraBrand`, `RemoteCamera` |
+| `com.naryzach.camlink.gopro` | GoPro: Bluetooth (`GoProProtocol`, `GoProSession`), HTTP (`GoProCamera`, `GoProMedia`), preview (`MpegTs`, `GoProPreview`) |
 | `com.naryzach.camlink.link` | Always-on `LinkService`, `LinkBus`, `CameraWifi` (`WifiNetworkSpecifier`), GPS feed |
 | `com.naryzach.camlink.ptp` | Pure-JVM PTP/IP client (`PtpIp`, `PtpIpClient`) with streaming reads |
 | `com.naryzach.camlink.eos` | Shared `CameraWifiHub`, `EosConnector` (SSDP/UPnP), `EosCamera`, `EosFiles`, `LiveController`, `PhotosController` |
@@ -75,6 +99,8 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action liveprobe
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action photoprobe
   ```
+  `--es op gopro --es host 10.0.2.2:8080 --ez save true` makes the app talk to a pretend GoPro at that address (in an emulator, `10.0.2.2` is the computer).
+
   To drive the app without touching the phone, use `--es op` with `on`, `off`, `pause`, `resume`, `wake` (connect to a sleeping camera), `photosopen` or `photosleave`.
 - **Trying the release code on a paired phone:** `./gradlew :app:assembleShrunk` builds the shrunk release code under the debug app's id, with the commands above. Install it with `adb install -r` over the debug app (pairing and settings stay), then reinstall the debug APK. Read its log with `adb logcat -s CamLink`.
 - **Persistent on-device log:** `adb shell run-as com.naryzach.camlink.debug cat files/camlink.log` (also viewable under **Settings → Diagnostics**).
@@ -86,6 +112,6 @@ Connecting to a sleeping camera wakes it, so CamLink never reconnects just becau
 - **Camera falls asleep:** it hangs up, CamLink shows **Camera asleep**, and Bluetooth GPS stops.
 - **You wake it** (half-press): CamLink connects and sends GPS again.
 - **You need it from the phone:** **Wake** in the notification, the shutter, Live View and Photos connect anyway, which wakes the camera.
-- **Camera switched off:** Photos can still connect and import (verified on the R6 II).
+- **Camera switched off:** CamLink shows **Camera switched off** and waits. Photos can still connect and import (verified on the R6 II).
 - Needs the **Nearby devices** permission, including Bluetooth scanning (declared as never used for location).
 - Live View and Photos from a sleeping camera take about 20 seconds to connect; the offer of a manual connection appears after 35.

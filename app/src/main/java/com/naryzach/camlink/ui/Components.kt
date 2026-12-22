@@ -182,16 +182,18 @@ fun SetupRow(title: String, subtitle: String, done: Boolean, onAllow: () -> Unit
     }
 }
 
-/** The five permission/battery rows. */
+/** The permission/battery rows. The two about location are left out when no paired camera wants it. */
 @Composable
-fun SetupRows(p: PermissionActions) {
+fun SetupRows(p: PermissionActions, withLocation: Boolean) {
     val s = p.state
     SetupRow("Nearby devices", "To talk to the camera.", s.nearby, p.askNearby)
-    SetupRow("Location", "To know where you are.", s.location, p.askLocation)
-    SetupRow("Location: all the time", "Choose \"Allow all the time\" so GPS keeps working with the screen off.", s.background, p.askBackground)
+    if (withLocation) {
+        SetupRow("Location", "To know where you are.", s.location, p.askLocation)
+        SetupRow("Location: all the time", "Choose \"Allow all the time\" so GPS keeps working with the screen off.", s.background, p.askBackground)
+    }
     SetupRow("Notifications", "Shows that the link is on, with Pause.", s.notifications, p.askNotifications)
     SetupRow("Battery: unrestricted", "Stops Android from putting the link to sleep.", s.battery, p.askBattery)
-    if (s.location && !s.background) TextButton(onClick = p.openAppSettings) { Text("Open app settings") }
+    if (withLocation && s.location && !s.background) TextButton(onClick = p.openAppSettings) { Text("Open app settings") }
 }
 
 @Composable

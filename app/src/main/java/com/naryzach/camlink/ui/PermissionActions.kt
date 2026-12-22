@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.link.CameraPairing
 import com.naryzach.camlink.link.LinkService
@@ -32,7 +33,7 @@ class PermissionActions(
     val askNotifications: () -> Unit,
     val askBattery: () -> Unit,
     val openAppSettings: () -> Unit,
-    val pairCamera: () -> Unit,
+    val pairCamera: (CameraBrand) -> Unit,
     /** Starts the link again after it was turned off (from the notification, or by a failed pairing). */
     val turnOn: () -> Unit,
 )
@@ -81,12 +82,13 @@ fun rememberPermissionActions(): PermissionActions {
                 Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
             )
         },
-        pairCamera = {
+        pairCamera = { brand ->
             if (!perms.nearby) {
                 askNearby()
             } else {
                 CameraPairing.start(
                     context,
+                    brand,
                     onPending = { picker.launch(IntentSenderRequest.Builder(it).build()) },
                     onError = { Toast.makeText(context, it, Toast.LENGTH_LONG).show() },
                 )
@@ -95,7 +97,7 @@ fun rememberPermissionActions(): PermissionActions {
         turnOn = {
             when {
                 !perms.nearby -> askNearby()
-                !perms.location -> askLocation()
+                !perms.location && CameraPrefs.current.camera?.brand?.takesLocation != false -> askLocation()
                 else -> {
                     CameraPrefs.update { it.copy(keepOn = true, paused = false) }
                     LinkService.start(context)

@@ -180,7 +180,7 @@ fun SyncTab() {
         Section("Full-quality camera backup") {
             SwitchRow(
                 "Auto-backup while shooting",
-                "Pulls every untouched RAW/JPEG/video from the camera as you shoot and uploads to SFTP (temporary staging copies auto-delete after backup).",
+                "Pulls every untouched RAW/JPEG/video from the camera as you shoot and uploads to SFTP (temporary staging copies auto-delete after backup). Keeps a GoPro awake with its Wi-Fi on, which drains its battery faster.",
                 savedConfig.autoBackupWhileShooting,
             ) { on ->
                 SyncPrefs.save(context, draftConfig().copy(autoBackupWhileShooting = on))

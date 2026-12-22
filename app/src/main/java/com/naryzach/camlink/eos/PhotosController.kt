@@ -1,6 +1,7 @@
 package com.naryzach.camlink.eos
 
 import android.content.Context
+import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.link.LinkBus
@@ -236,7 +237,7 @@ object PhotosController {
 
     fun deleteFromCamera(item: CameraMediaItem) {
         CameraWifiHub.enqueue { cam ->
-            val ok = cam.deleteObject(item.handle)
+            val ok = cam.delete(item)
             if (ok) {
                 _ui.update { it.copy(items = it.items.filterNot { m -> m.handle == item.handle }, notice = "Deleted ${item.filename} from camera") }
             } else {
@@ -245,7 +246,7 @@ object PhotosController {
         }
     }
 
-    private fun loadInitialCards(camera: EosCamera) {
+    private fun loadInitialCards(camera: RemoteCamera) {
         val storages = camera.listStorages()
         if (storages.isEmpty()) {
             _ui.update { it.copy(phase = Phase.Failed, message = "No memory card found in the camera.") }
@@ -256,7 +257,7 @@ object PhotosController {
         loadStorage(camera, firstId)
     }
 
-    private fun loadStorage(camera: EosCamera, storageId: Int) {
+    private fun loadStorage(camera: RemoteCamera, storageId: Int) {
         val items = camera.listMedia(storageId)
         log("loaded ${items.size} media items from card 0x%x".format(storageId))
         val cachedMap = mutableMapOf<Int, String>()
@@ -277,10 +278,10 @@ object PhotosController {
         }
     }
 
-    private fun fetchThumb(context: Context, camera: EosCamera, item: CameraMediaItem) {
+    private fun fetchThumb(context: Context, camera: RemoteCamera, item: CameraMediaItem) {
         val f = thumbFile(context, item)
         if (!f.isFile || f.length() <= 64) {
-            val jpg = camera.getThumbnail(item.handle) ?: return
+            val jpg = camera.thumbnail(item) ?: return
             runCatching { f.writeBytes(jpg) }
         }
         if (f.isFile && f.length() > 64) {
@@ -288,7 +289,7 @@ object PhotosController {
         }
     }
 
-    private fun runDownloads(context: Context, camera: EosCamera, items: List<CameraMediaItem>, mode: String) {
+    private fun runDownloads(context: Context, camera: RemoteCamera, items: List<CameraMediaItem>, mode: String) {
         val tmpDir = File(context.cacheDir, "dl_tmp").apply { mkdirs() }
         var savedCount = 0
         var failedCount = 0
@@ -302,7 +303,7 @@ object PhotosController {
             val tmpFile = File(tmpDir, item.filename)
             val ok = try {
                 FileOutputStream(tmpFile).use { fos ->
-                    camera.downloadObject(item.handle, item.sizeBytes, fos) { done, total ->
+                    camera.download(item, fos) { done, total ->
                         _ui.update { s -> s.copy(download = DownloadProgress(item.filename, idx + 1, items.size, done, total)) }
                     }
                 }
@@ -350,14 +351,8 @@ object PhotosController {
                     }
                     if (itemSaved) savedCount++ else failedCount++
                 } else {
-                    val mime = when (item.kind) {
-                        MediaKind.Jpeg -> "image/jpeg"
-                        MediaKind.Heif -> "image/heif"
-                        MediaKind.Video -> "video/mp4"
-                        else -> "application/octet-stream"
-                    }
                     val saved = PhotoStore.saveToGallery(
-                        context, tmpFile, item.filename, item.filename, mime, item.kind.badge, item.epochSeconds, cachedThumb,
+                        context, tmpFile, item.filename, item.filename, item.mimeType, item.kind.badge, item.epochSeconds, cachedThumb,
                     )
                     if (saved != null) savedCount++ else failedCount++
                 }

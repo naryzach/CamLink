@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import com.naryzach.camlink.ble.AndroidGatt
 import com.naryzach.camlink.ble.BondHelper
 import com.naryzach.camlink.ble.bluetoothEnabled
+import com.naryzach.camlink.camera.CameraBrand
 import kotlinx.coroutines.flow.mapNotNull
 import com.naryzach.camlink.data.Hex
 import com.naryzach.camlink.canon.CameraPower
@@ -30,6 +31,8 @@ import com.naryzach.camlink.ble.cameraAdvertisements
 import com.naryzach.camlink.canon.CanonSession
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.SavedCamera
+import com.naryzach.camlink.gopro.GoProAdvert
+import com.naryzach.camlink.gopro.GoProSession
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -55,10 +58,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import java.time.ZonedDateTime
 import kotlin.math.min
 
 /**
- * The always-on part: keeps a Bluetooth link to the paired camera and, while the camera wants location, sends the phone's position.
+ * The always-on part: keeps a Bluetooth link to the paired camera and, while the camera wants location (Canon only), sends the phone's position.
  * GPS is on only while the camera is connected and has asked for it, so a camera that is switched off costs almost nothing.
  */
 class LinkService : Service() {
@@ -71,9 +75,9 @@ class LinkService : Service() {
     private var cameraNetwork: CameraNetwork? = null
     private val wifiMutex = Mutex()
 
-    /** The Bluetooth session of the link that is up, if one is. */
+    /** Switches the camera's own Wi-Fi off, over the Bluetooth link that is up, if one is. */
     @Volatile
-    private var currentSession: CanonSession? = null
+    private var cameraWifiOff: (suspend () -> Any?)? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -152,10 +156,41 @@ class LinkService : Service() {
         return WifiHandoffResult.Joined(joined)
     }
 
-    private suspend fun releaseCameraWifi(session: CanonSession?) = wifiMutex.withLock {
+    /** GoPro's hand-off: read the network's name and password, have the camera switch it on, and join. */
+    private suspend fun acquireGoProWifi(session: GoProSession, onStatus: (String) -> Unit): WifiHandoffResult = wifiMutex.withLock {
+        cameraNetwork?.let { existing ->
+            existing.bindProcess()
+            return WifiHandoffResult.Joined(existing)
+        }
+        onStatus("Waiting for Bluetooth camera link…")
+        withTimeoutOrNull(GOPRO_READY_MS) { session.stage.first { it == GoProSession.Stage.Ready } }
+            ?: return WifiHandoffResult.Failed("The GoPro did not finish connecting over Bluetooth in time.")
+        onStatus("Waking camera Wi-Fi…")
+        val ap = session.startWifi() ?: return WifiHandoffResult.Failed("The GoPro did not switch its Wi-Fi on. Close any open menu on the camera and try again.")
+        onStatus("Joining ${ap.ssid}…")
+        val started = System.currentTimeMillis()
+        fun log(line: String) = LinkBus.log("wifi handoff: $line")
+        var joined = CameraWifi.join(applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = ::log, wpa3First = false)
+        if (joined == null && System.currentTimeMillis() - started < 15_000) {
+            // Android gave up before the network was on the air
+            log("not there yet; trying once more")
+            delay(2_000)
+            joined = CameraWifi.join(applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = ::log, wpa3First = false)
+        }
+        if (joined == null) {
+            log("phone could not join '${ap.ssid}'")
+            session.stopWifi()
+            return WifiHandoffResult.Failed("Phone could not join ${ap.ssid}. Make sure CamLink is excluded from any VPN.")
+        }
+        cameraNetwork = joined
+        log("joined ${ap.ssid}, bound=${joined.bindProcess()} (${System.currentTimeMillis() - started}ms)")
+        return WifiHandoffResult.Joined(joined)
+    }
+
+    private suspend fun releaseCameraWifi(switchOff: (suspend () -> Any?)?) = wifiMutex.withLock {
         cameraNetwork?.close()
         cameraNetwork = null
-        val stopped = session?.wifi?.stop()
+        val stopped = switchOff?.invoke()
         LinkBus.log("wifi handoff: released network, stop=$stopped")
     }
 
@@ -356,7 +391,7 @@ class LinkService : Service() {
                 is com.naryzach.camlink.eos.EosConnector.Result.Failed -> LinkBus.log("join: ${res.reason}")
             }
         }
-        releaseCameraWifi(session)
+        releaseCameraWifi(session.wifi::stop)
     }
 
     override fun onCreate() {
@@ -366,7 +401,7 @@ class LinkService : Service() {
         // Letting go of the camera's Wi-Fi has to work without a Bluetooth link too: it may have dropped or been paused in the meantime.
         // Left to the link, the request was lost and the next live view or transfer reused the dead network.
         scope.launch {
-            LinkBus.commands.collect { if (it == CameraCommand.ReleaseWifi) launch { releaseCameraWifi(currentSession) } }
+            LinkBus.commands.collect { if (it == CameraCommand.ReleaseWifi) launch { releaseCameraWifi(cameraWifiOff) } }
         }
     }
 
@@ -399,7 +434,8 @@ class LinkService : Service() {
         if (work?.isActive != true) {
             work = scope.launch {
                 // Paused = no Bluetooth link and no GPS at all, so the camera can sleep and the phone rests. Canceling [linkLoop] closes both.
-                CameraPrefs.settings.map { it.paused }.distinctUntilChanged().collectLatest { paused ->
+                // Another camera chosen: the same, then on to the new one.
+                CameraPrefs.settings.map { it.paused to it.camera?.address }.distinctUntilChanged().collectLatest { (paused, _) ->
                     if (paused) {
                         LinkBus.setPhase(Phase.Paused)
                         notifier.update(LinkBus.status.value)
@@ -424,8 +460,10 @@ class LinkService : Service() {
         LinkBus.setPhase(Phase.Searching)
         var said: CameraPower? = null
         var unreadable = false
-        val states = applicationContext.cameraAdvertisements(camera.address) { LinkBus.log(it) }.mapNotNull { data ->
-            val power = CameraAdvert.parse(data)?.power
+        val goPro = camera.brand == CameraBrand.GoPro
+        val companyIds = if (goPro) GoProAdvert.COMPANY_IDS else listOf(CameraAdvert.COMPANY_ID)
+        val states = applicationContext.cameraAdvertisements(camera.address, companyIds) { LinkBus.log(it) }.mapNotNull { data ->
+            val power = if (goPro) GoProAdvert.parse(data)?.power else CameraAdvert.parse(data)?.power
             if (power == null) {
                 if (!unreadable) LinkBus.log("heard the camera but could not read its state [${Hex.encode(data)}]")
                 unreadable = true
@@ -433,8 +471,9 @@ class LinkService : Service() {
                 said = power
                 LinkBus.log("camera says it is ${power.words} [${Hex.encode(data)}]")
                 when (power) {
-                    CameraPower.AutoPowerOff -> LinkBus.setPhase(Phase.Asleep)
-                    CameraPower.SwitchedOff -> LinkBus.setPhase(Phase.Asleep, "The camera is switched off. GPS comes back when you switch it on.")
+                    // a GoPro that was switched off with its button is only asleep, and says so
+                    CameraPower.AutoPowerOff -> LinkBus.setPhase(Phase.Asleep, if (goPro) "The GoPro is off or asleep. It connects by itself when you turn it on." else "")
+                    CameraPower.SwitchedOff -> LinkBus.setPhase(Phase.SwitchedOff)
                     CameraPower.On -> LinkBus.setPhase(Phase.Searching)
                 }
                 notifier.update(LinkBus.status.value)
@@ -456,12 +495,13 @@ class LinkService : Service() {
         when {
             CameraPrefs.current.paused -> noLinkForShot("CamLink is paused")
             status.connected -> LinkBus.send(CameraCommand.TakePhoto)
-            status.phase == Phase.Asleep -> {
+            status.phase.resting -> {
                 // wake the camera first, then take the shot as soon as it is ready
                 LinkBus.log("shutter: waking the camera first")
                 LinkBus.wake()
+                val patience = if (CameraPrefs.current.camera?.brand == CameraBrand.GoPro) GOPRO_READY_MS else WAKE_FOR_SHOT_MS
                 scope.launch {
-                    val up = withTimeoutOrNull(WAKE_FOR_SHOT_MS) { LinkBus.status.first { it.connected } }
+                    val up = withTimeoutOrNull(patience) { LinkBus.status.first { it.connected } }
                     if (up != null) LinkBus.send(CameraCommand.TakePhoto) else noLinkForShot("Camera not connected")
                 }
             }
@@ -471,6 +511,11 @@ class LinkService : Service() {
 
     private fun noLinkForShot(message: String) {
         LinkBus.log("shutter: no link to the camera")
+        shutterProblem(message)
+    }
+
+    /** The button may have been the widget's, with no app screen open to say it on. */
+    private fun shutterProblem(message: String) {
         buzz()
         Handler(Looper.getMainLooper()).post { Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show() }
     }
@@ -491,7 +536,7 @@ class LinkService : Service() {
         val locationAllowed = has(Manifest.permission.ACCESS_FINE_LOCATION) || has(Manifest.permission.ACCESS_COARSE_LOCATION)
         if (locationAllowed) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
         if (types == 0) {
-            LinkBus.setPhase(Phase.NeedsPermission, "Allow Nearby devices and Location in Setup.")
+            LinkBus.setPhase(Phase.NeedsPermission, "Allow Nearby devices in Setup.")
             return false
         }
         return try {
@@ -611,12 +656,13 @@ class LinkService : Service() {
             LinkBus.setPhase(Phase.Connecting)
             if (!BondHelper.ensureBonded(applicationContext, device, BOND_TIMEOUT_MS)) return Outcome.BondFailed
             if (!gatt.discoverServices()) return Outcome.CouldNotConnect
+            if (camera.brand == CameraBrand.GoPro) return serveGoPro(camera, gatt)
 
             val session = CanonSession(
                 gatt, camera.identity(), alreadyPaired = camera.paired, log = { LinkBus.log(it) },
                 initPath = CameraPrefs.current.initPath,
             )
-            currentSession = session
+            cameraWifiOff = session.wifi::stop
             var failure: CanonSession.Failure? = null
             coroutineScope {
                 launch {
@@ -701,8 +747,70 @@ class LinkService : Service() {
                 CanonSession.Failure.NoConfirmation -> Outcome.NeedsRepair("The camera was not confirmed in time. Try again.")
             }
         } finally {
-            currentSession = null
+            cameraWifiOff = null
             gatt.close()
+        }
+    }
+
+    /** The GoPro half of [serve]: the shutter and the Wi-Fi hand-off. There is no location to send. Ends when the link drops. */
+    private suspend fun serveGoPro(camera: SavedCamera, gatt: AndroidGatt): Outcome {
+        val session = GoProSession(
+            gatt,
+            alreadyPaired = camera.paired,
+            phoneName = Build.MODEL,
+            clock = { if (CameraPrefs.current.autoTime) ZonedDateTime.now() else null },
+            log = { LinkBus.log(it) },
+        )
+        cameraWifiOff = session::stopWifi
+        var failure: GoProSession.Failure? = null
+        coroutineScope {
+            launch {
+                failure = session.run()
+                gatt.close() // ends the wait below
+            }
+            launch {
+                session.stage.first { it == GoProSession.Stage.Ready }
+                if (!camera.paired) CameraPrefs.update { s -> if (s.camera?.address == camera.address) s.copy(camera = s.camera.copy(paired = true)) else s }
+                gatt.saveBattery()
+                session.status.map { it.batteryPercent to it.encoding }.distinctUntilChanged().collect { (battery, recording) ->
+                    LinkBus.setPhase(Phase.Connected, listOfNotNull(if (recording) "Recording" else "Ready", battery?.let { "battery $it%" }).joinToString(" · "))
+                }
+            }
+            launch {
+                LinkBus.commands.collect { command ->
+                    when (command) {
+                        CameraCommand.TakePhoto -> launch {
+                            val problem = session.pressShutter()
+                            LinkBus.log(if (problem == null) "shutter: pressed" else "shutter: $problem")
+                            if (problem != null) shutterProblem("GoPro: $problem")
+                        }
+                        is CameraCommand.AcquireWifi -> launch {
+                            val res = try {
+                                acquireGoProWifi(session, command.onStatus)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                command.result.complete(WifiHandoffResult.Failed("The Bluetooth link to the camera dropped."))
+                                throw e
+                            } catch (e: Exception) {
+                                WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+                            }
+                            command.result.complete(res)
+                        }
+                        CameraCommand.DebugExplore -> gatt.explore()
+                        CameraCommand.ReleaseWifi -> Unit // handled for the whole service, with or without a link
+                        is CameraCommand.DebugWifi, is CameraCommand.DebugWrite -> LinkBus.log("that debug command is for Canon cameras")
+                    }
+                }
+            }
+            gatt.awaitDisconnected()
+            coroutineContext.job.cancelChildren()
+        }
+        return when (val f = failure) {
+            null -> Outcome.Dropped
+            GoProSession.Failure.NotAGoPro -> Outcome.NeedsRepair("That device is not a GoPro CamLink can use (HERO9 Black or newer).")
+            is GoProSession.Failure.NoAnswer -> {
+                LinkBus.log("GoPro: ${f.why}")
+                Outcome.CouldNotConnect
+            }
         }
     }
 
@@ -775,6 +883,9 @@ class LinkService : Service() {
         const val ACTION_SHOOT = "com.naryzach.camlink.SHOOT"
         private const val DIRECT_CONNECT_MS = 6_000L
         private const val WAIT_SLICE_MS = 45_000L
+
+        /** A GoPro woken from sleep boots before it answers. */
+        private const val GOPRO_READY_MS = 28_000L
 
         /** How long a shot from the widget waits for a sleeping camera to wake and connect before giving up. */
         private const val WAKE_FOR_SHOT_MS = 15_000L

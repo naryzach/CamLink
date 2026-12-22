@@ -90,4 +90,6 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.sshd.sftp)
     testImplementation(libs.slf4j.nop)
+    // the JVM the tests run on has only empty stand-ins for Android's own org.json
+    testImplementation(libs.org.json)
 }

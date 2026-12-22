@@ -1,6 +1,6 @@
 # Canon EOS BLE, Wi-Fi Handoff, PTP/IP & CR3 Protocol Notes
 
-This document records the exact protocol mechanics reverse-engineered and verified live against a **Canon EOS R6 Mark II (firmware 1.7.0)** and **OnePlus (Android 16)** during CamLink development.
+This document records the exact protocol mechanics reverse-engineered and verified live against a **Canon EOS R6 Mark II (firmware 1.7.0)** and **OnePlus (Android 16)** during CamLink development. [Section 8](#8-gopro) is about GoPro and comes from its published documents instead.
 
 > **Safety Warning:** Never send guessed or unverified bytes to Canon BLE characteristics—especially `0001000a` (`CHR_IDENTITY`). During early exploration, unverified writes to `0001000a` correlated with a camera `Err 70` lockup. Only send sequences verified against Canon Camera Connect / EOS Utility captures.
 
@@ -213,3 +213,59 @@ Seen on the R6 II (2026-12-07):
 - The camera hangs up (`status 19`) when its auto power off fires, even while positions are being written, and advertises "asleep" a few seconds later.
 - **Connecting to a sleeping camera wakes it.** Reconnecting after every hang-up, or leaving an `autoConnect` request pending, keeps it awake indefinitely. Connect only when the advertisement says on.
 - Whether the advertisement is merely present says nothing: a sleeping camera advertises too, and Android's presence reports for it come and go.
+
+---
+
+## 8. GoPro
+
+Unlike everything above, none of this was reverse-engineered or seen on a camera. It comes from GoPro's published [Open GoPro](https://gopro.github.io/OpenGoPro/) documents and their Python SDK, and has not been tried on a real GoPro yet.
+
+### Bluetooth
+
+Ids are `b5f9XXXX-aa8d-11e3-9046-0002a5d5c51b`, written `GP-XXXX`. The camera must be bonded before it answers.
+
+| Service | Characteristic | Purpose |
+|---|---|---|
+| `FEA6` | `GP-0072` → `GP-0073` | Commands and their answers |
+| | `GP-0074` → `GP-0075` | Settings and the keep-alive |
+| | `GP-0076` → `GP-0077` | Status questions, and changes the camera reports by itself |
+| `GP-0001` | `GP-0002`, `GP-0003` | Wi-Fi name and password (never logged) |
+| `GP-0090` | `GP-0091` → `GP-0092` | "Pairing finished" |
+
+Messages are cut into packets of at most 20 bytes. The first starts with a length (CamLink always sends the 13-bit form, `20 | high bits`, `low byte`), the rest with `80 | counter`.
+
+CamLink's sequence on every connection:
+1. Subscribe to the answers. The camera forgets subscriptions when the link drops.
+2. Ask for the hardware info (`3C`) until the answer is a success. A camera that was asleep is still starting up.
+3. First time only: `03 01` + protobuf {result = 0, phone name}, which ends the camera's pairing screen.
+4. Set the clock: `0F` (local time, minutes from UTC with summer time included, summer time flag), or `0D` without the time zone if that is refused.
+5. Subscribe to status changes (`53`): overheating 6, busy 8, recording 10, card 33, Wi-Fi 69, battery 70, preset group 96.
+
+- **Shutter:** `01 01 01` starts, `01 01 00` stops. The recording status is asked for first, since the same button does both.
+- **Wi-Fi:** `17 01 01` on, `17 01 00` off. The answer only means the command was accepted; the network is up when status 69 turns `1`.
+- **Keep-alive:** `5B 01 42` every 3 s, sent only while the Wi-Fi is in use, so the camera's own auto power off still works the rest of the time.
+
+### Advertisement
+
+Manufacturer data, company id sent as `F2 02` (CamLink accepts either byte order): `[layout version 2 or 3] [status] [model id] …`. Status bit 0 = awake, bit 1 = Wi-Fi on, bit 2 = pairing mode. As with Canon, connecting wakes a sleeping camera, so CamLink connects only when bit 0 is set. The camera advertises while on and for the first 8 hours of sleep, and does not tell sleep from switched off.
+
+### Wi-Fi
+
+The camera is `10.5.5.9:8080` on its own network. Every command is an HTTP GET; a busy camera answers 409 or 503 and is asked again.
+
+| Path | Purpose |
+|---|---|
+| `/gopro/camera/info`, `/gopro/camera/state` | Model; statuses (same ids as over Bluetooth) |
+| `/gopro/camera/stream/start`, `/stop` | Preview: MPEG transport stream to the phone's UDP port 8554, H.264 or HEVC depending on the model |
+| `/gopro/camera/shutter/start`, `/stop` | Shutter |
+| `/gopro/camera/presets/set_group?id=` | 1000 video, 1001 photo, 1002 time lapse |
+| `/gopro/camera/digital_zoom?percent=` | Zoom |
+| `/gopro/camera/set_date_time?date=&time=&tzone=&dst=` | Clock |
+| `/gopro/media/list`, `/thumbnail?path=`, `/delete/file?path=` | Card |
+| `/videos/DCIM/<folder>/<file>` | Download |
+
+### To check on a real camera
+
+- **Times in the media list** are taken to be local time written as if it were UTC. That comes from a single report for a HERO12 (gopro/OpenGoPro issue 585). If downloads are off by the time zone, look at `GoProMedia.trueTime`.
+- **`.GPR` files:** the documents do not say whether they can be downloaded. CamLink asks for the first one and hides them all if the camera does not have it.
+- **MISSION 1:** the documents describe a second set of status commands with two-byte ids for some newer cameras. CamLink uses the one-byte ones.

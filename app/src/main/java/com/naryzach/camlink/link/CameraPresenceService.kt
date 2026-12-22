@@ -10,9 +10,11 @@ import com.naryzach.camlink.data.CameraPrefs
  */
 class CameraPresenceService : CompanionDeviceService() {
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
+        val settings = CameraPrefs.current
+        // another paired camera, not the one in use: switching is the user's decision
+        if (settings.camera != null && associationInfo.id != settings.camera.associationId) return
         LinkBus.log("the system says the camera is nearby")
         LinkBus.cameraNearby()
-        val settings = CameraPrefs.current
         if (settings.keepOn && settings.camera != null) LinkService.start(this)
     }
 

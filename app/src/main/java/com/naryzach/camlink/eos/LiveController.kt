@@ -2,6 +2,9 @@ package com.naryzach.camlink.eos
 
 import android.content.Context
 import androidx.compose.ui.graphics.ImageBitmap
+import com.naryzach.camlink.camera.CameraBrand
+import com.naryzach.camlink.gopro.GoProMode
+import com.naryzach.camlink.gopro.GoProStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,7 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
-/** Live view, touch-to-focus, manual focus drive, and full shooting controls over [CameraWifiHub]. */
+/** Live view and shooting controls over [CameraWifiHub]. Focus, zoom steps and settings are Canon's; modes and smooth zoom are GoPro's. */
 object LiveController {
     enum class Phase { Idle, Connecting, Connected, Failed }
 
@@ -29,6 +32,8 @@ object LiveController {
         val shots: Int = 0,
         val connectMode: CameraWifiHub.ConnectMode = CameraWifiHub.ConnectMode.Auto,
         val connectingSinceMs: Long = 0L,
+        val brand: CameraBrand = CameraBrand.Canon,
+        val goPro: GoProStatus? = null,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -55,6 +60,8 @@ object LiveController {
                 shots = s.shots,
                 connectMode = s.connectMode,
                 connectingSinceMs = s.connectingSinceMs,
+                brand = s.brand,
+                goPro = s.goPro,
             )
         }
         .stateIn(scope, SharingStarted.Eagerly, UiState())
@@ -82,15 +89,24 @@ object LiveController {
     fun shoot() = CameraWifiHub.enqueue { camera ->
         if (camera.shoot()) {
             CameraWifiHub.incrementShots()
+            CameraWifiHub.setNotice("")
         } else {
-            CameraWifiHub.setNotice("The camera did not take the photo")
+            CameraWifiHub.setNotice(CameraWifiHub.state.value.goPro?.problem ?: "The camera did not take the photo")
         }
     }
 
-    fun setProp(prop: Int, value: Int) = CameraWifiHub.enqueue { camera ->
+    fun setGoProMode(mode: GoProMode) = CameraWifiHub.enqueueGoPro { camera ->
+        CameraWifiHub.setNotice(if (camera.setMode(mode)) "" else "The camera did not switch to ${mode.label.lowercase()}")
+    }
+
+    fun setGoProZoom(percent: Int) = CameraWifiHub.enqueueGoPro { camera ->
+        CameraWifiHub.setNotice(if (camera.setZoom(percent)) "" else "Zoom is not available in this mode")
+    }
+
+    fun setProp(prop: Int, value: Int) = CameraWifiHub.enqueueEos { camera ->
         val ok = camera.setProp(prop, value)
         camera.pollEvents()
-        CameraWifiHub.publishProps(camera)
+        CameraWifiHub.publish(camera)
         if (!ok) {
             CameraWifiHub.setNotice("Camera refused setting (check mode dial / lens)")
         } else {
@@ -100,7 +116,7 @@ object LiveController {
 
     fun setLiveView(on: Boolean) = CameraWifiHub.setLiveView(on)
 
-    fun zoom(level: Int) = CameraWifiHub.enqueue { camera ->
+    fun zoom(level: Int) = CameraWifiHub.enqueueEos { camera ->
         if (camera.zoom(level)) {
             CameraWifiHub.setZoomLevel(level)
             CameraWifiHub.setNotice("")
@@ -114,7 +130,7 @@ object LiveController {
      * Scales to the camera's Live View coordinate space (e.g. 6000×4000), moves the AF point
      * (and zoom window if magnified), and triggers autofocus.
      */
-    fun touchFocus(normX: Float, normY: Float) = CameraWifiHub.enqueue { camera ->
+    fun touchFocus(normX: Float, normY: Float) = CameraWifiHub.enqueueEos { camera ->
         val s = CameraWifiHub.state.value
         val x = (normX.coerceIn(0.02f, 0.98f) * s.coordWidth).toInt()
         val y = (normY.coerceIn(0.02f, 0.98f) * s.coordHeight).toInt()
@@ -124,11 +140,11 @@ object LiveController {
         camera.touchAf(x, y)
     }
 
-    fun doAf() = CameraWifiHub.enqueue { camera -> camera.doAf() }
+    fun doAf() = CameraWifiHub.enqueueEos { camera -> camera.doAf() }
 
-    fun cancelAf() = CameraWifiHub.enqueue { camera -> camera.cancelAf() }
+    fun cancelAf() = CameraWifiHub.enqueueEos { camera -> camera.cancelAf() }
 
-    fun driveLens(step: Int) = CameraWifiHub.enqueue { camera -> camera.driveLens(step) }
+    fun driveLens(step: Int) = CameraWifiHub.enqueueEos { camera -> camera.driveLens(step) }
 
     fun syncClock() = CameraWifiHub.enqueue { camera ->
         val ok = camera.setClock(System.currentTimeMillis() / 1000)

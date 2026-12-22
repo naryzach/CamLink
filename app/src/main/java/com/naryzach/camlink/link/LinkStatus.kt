@@ -14,8 +14,9 @@ import java.time.LocalTime
 /** Where the link to the camera is, in the words the screen and the notification use. */
 enum class Phase(val title: String, val hint: String) {
     Off("Off", "CamLink is turned off. Tap Resume to connect to the camera again."),
-    Paused("Paused", "Bluetooth and GPS are off. Tap Resume when you want them back."),
+    Paused("Paused", "CamLink is not using Bluetooth or GPS. Tap Resume to connect to the camera again."),
     Asleep("Camera asleep", "CamLink is leaving it alone. GPS comes back by itself when you wake the camera."),
+    SwitchedOff("Camera switched off", "GPS comes back by itself when you switch the camera on."),
     NoCamera("No camera paired", "Pair your camera to get started."),
     BluetoothOff("Bluetooth is off", "Turn Bluetooth on. The link resumes by itself."),
     NeedsPermission("Permission needed", "Open Setup below and allow what is missing."),
@@ -27,6 +28,10 @@ enum class Phase(val title: String, val hint: String) {
     WaitingForFix("Waiting for GPS", "Looking for a position fix. It helps to be outside."),
     Sending("Sending GPS to the camera", ""),
     NeedsRepair("Pair again", "The camera does not know this phone any more."),
+    ;
+
+    /** The camera is in reach but not on, so CamLink leaves it alone until it wakes or the user asks for it. */
+    val resting: Boolean get() = this == Asleep || this == SwitchedOff
 }
 
 class SentFix(
@@ -98,12 +103,12 @@ object LinkBus {
     /** Asks [LinkService] to wake and join the camera's Wi-Fi over Bluetooth. Waits briefly if BLE is mid-reconnect. */
     suspend fun acquireWifi(onStatus: (String) -> Unit = {}): WifiHandoffResult {
         // opening live view or the photos is using the camera: it may be woken, and then the link takes a few seconds to come up
-        val wasAsleep = _status.value.phase == Phase.Asleep
+        val wasAsleep = _status.value.phase.resting
         if (wasAsleep) onStatus("Waking the camera…")
         wake()
         if (!_status.value.connected) {
             val phase = _status.value.phase
-            if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting || phase == Phase.Asleep) {
+            if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting || phase.resting) {
                 onStatus("Waiting for Bluetooth camera link…")
                 val up = kotlinx.coroutines.withTimeoutOrNull(if (wasAsleep) 15_000 else 6_000) {
                     _status.first { it.connected }
