@@ -136,7 +136,7 @@ private fun BackupCard(config: SftpConfig, p: PermissionActions) {
             else Outcome(fetch.message, fetch.isProblem)
             if (send.sending) Progress(send.message, send.number, send.total, send.bytes, send.totalBytes)
             else Outcome(send.message, send.isProblem)
-            if (!fetch.fetching && options.automatic && standing.isNotEmpty()) Muted(standing)
+            if (!fetch.fetching && options.automatic && standing.isNotEmpty() && standing != fetch.message) Muted(standing)
 
             if (resting && options.automatic) {
                 Button(
@@ -253,7 +253,7 @@ private fun AutomaticSection(config: SftpConfig) {
 /** At the 75 megabits a second that a Canon R6 Mark II sends. */
 private fun hours(bytes: Long): String {
     val minutes = bytes / 9_300_000 / 60
-    return if (minutes < 90) "${maxOf(minutes, 1)} minutes" else "${(minutes + 30) / 60} hours"
+    return if (minutes < 2) "a minute" else if (minutes < 90) "$minutes minutes" else "${(minutes + 30) / 60} hours"
 }
 
 private fun photos(n: Int): String = BackupController.photos(n)

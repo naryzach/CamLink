@@ -1,13 +1,27 @@
 package com.naryzach.camlink.link
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.naryzach.camlink.R
 import com.naryzach.camlink.data.CameraPrefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -22,6 +36,10 @@ object VpnPause {
     private const val PAUSED = "tailscale_paused"
     private const val GONE_MS = 8_000L
     private const val BACK_MS = 15_000L
+
+    /** Tailscale is usually back within a few seconds. After this long it is not going to be. */
+    private const val MISSED_MS = 40_000L
+    private const val NOTIFICATION = 43
 
     /** What to tell the user when it happened. The screens recognize it and say what helps. */
     const val BLOCKED = "Your VPN does not let CamLink into the camera's own network."
@@ -84,6 +102,47 @@ object VpnPause {
         tell(context, "CONNECT_VPN")
         comingBack = true
         LinkBus.log("vpn: Tailscale on again")
+        makeSure(context.applicationContext)
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var watch: Job? = null
+
+    /** Android may keep Tailscale from starting in the background, and Tailscale tells nobody. The user relies on it, so CamLink says so. */
+    @Synchronized
+    private fun makeSure(context: Context) {
+        watch?.cancel()
+        watch = scope.launch {
+            val back = withTimeoutOrNull(MISSED_MS) { while (!covered(context)) delay(1_000) } != null
+            // without any network Tailscale cannot be on either, and paused again means that there is another visit to the camera
+            if (back || prefs(context).getBoolean(PAUSED, false) || manager(context)?.activeNetwork == null) return@launch
+            LinkBus.log("vpn: Tailscale did not come back")
+            showMissing(context)
+            while (!covered(context)) delay(5_000)
+            NotificationManagerCompat.from(context).cancel(NOTIFICATION)
+        }
+    }
+
+    private fun showMissing(context: Context) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel("vpn", "Tailscale", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Says when Tailscale did not switch on again after CamLink had paused it"
+            },
+        )
+        val open = context.packageManager.getLaunchIntentForPackage(TAILSCALE)
+            ?.let { PendingIntent.getActivity(context, NOTIFICATION, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) }
+        val text = "CamLink had paused it for the camera's Wi-Fi. Tap to open Tailscale and switch it on."
+        val notification = NotificationCompat.Builder(context, "vpn")
+            .setSmallIcon(R.drawable.ic_stat_pin)
+            .setContentTitle("Tailscale is still off")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        NotificationManagerCompat.from(context).notify(NOTIFICATION, notification)
     }
 
     @Volatile

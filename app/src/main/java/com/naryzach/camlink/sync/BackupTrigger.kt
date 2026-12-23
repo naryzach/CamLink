@@ -35,7 +35,7 @@ object BackupTrigger {
 
     /** What it is waiting for, in the words of the screen. */
     enum class Wait(val words: String) {
-        NothingNew("Everything on the camera is backed up."),
+        NothingNew("There are no new photos on the camera."),
         Vpn("While Tailscale is on, CamLink cannot get into the camera's Wi-Fi. Switch on \"Pause Tailscale for the camera\" on the Sync page."),
         CameraOn("New photos are fetched once the camera is switched off or has been asleep for a while."),
         CameraAway("New photos are fetched when the camera is near the phone again."),

@@ -299,7 +299,7 @@ object BackupController {
             conclude(BackupRun.Result(0, 0, null, 0, null, e.message ?: e.javaClass.simpleName), byHand)
         } finally {
             LinkBus.setBackup("")
-            awake.release()
+            awake.acquire(AFTERWARDS_MS) // then it lets go by itself
         }
         BackupSender.kick()
         if (byHand) return
@@ -407,12 +407,18 @@ object BackupController {
         LinkBus.endQuiet() // also when there never was a link: the next one is the user's
     }
 
-    fun photos(n: Int): String = if (n == 1) "1 photo" else "$n photos"
+    fun photos(n: Int): String {
+        val what = if (SyncPrefs.options.value.videos) "file" else "photo"
+        return if (n == 1) "1 $what" else "$n ${what}s"
+    }
 
     private const val CONTACT_EVERY_MS = 5 * 60_000L
     private const val LOOK_EVERY_MS = 3_000L
     private const val LONGEST_PAUSE_MS = 12 * 3_600_000L
     private const val AWAKE_MS = 15 * 60_000L
+
+    /** For the way out of the camera's network and back to the server, until [BackupSender] keeps the phone awake itself. */
+    private const val AFTERWARDS_MS = 40_000L
     private const val BACK_TO_REST_MS = 60_000L
 
     /** So long after a look at its cards a camera that was asleep may still be awake, without anybody using it. */

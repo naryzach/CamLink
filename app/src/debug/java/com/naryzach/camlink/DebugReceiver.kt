@@ -12,11 +12,15 @@ import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
+import com.naryzach.camlink.link.VpnPause
 import com.naryzach.camlink.sync.BackupController
 import com.naryzach.camlink.sync.BackupSender
 import com.naryzach.camlink.sync.SftpConfig
 import com.naryzach.camlink.sync.SyncPrefs
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
@@ -130,16 +134,35 @@ class DebugReceiver : BroadcastReceiver() {
                 }
                 val now = SystemClock.elapsedRealtime()
                 val until = now + intent.getIntExtra("seconds", 120) * 1000L
+                val turn = heardTurn.incrementAndGet()
                 LinkBus.stoppedListening()
                 LinkBus.heard(power, now - intent.getIntExtra("since", 0) * 1000L)
                 thread {
-                    while (SystemClock.elapsedRealtime() < until) {
+                    while (SystemClock.elapsedRealtime() < until && heardTurn.get() == turn) {
                         LinkBus.heard(power, SystemClock.elapsedRealtime())
                         Thread.sleep(2_000)
                     }
-                    LinkBus.stoppedListening()
+                    if (heardTurn.get() == turn) LinkBus.stoppedListening()
                 }
             }
+            // pauses Tailscale as for a visit to the camera, --ei seconds 4, and says how long it took to go and to come back
+            "vpnpause" -> thread {
+                fun since(start: Long) = "${SystemClock.elapsedRealtime() - start} ms, covered=${VpnPause.covered(context)}"
+                runBlocking {
+                    var start = SystemClock.elapsedRealtime()
+                    LinkBus.log("vpn: covered=${VpnPause.covered(context)} tailscale=${VpnPause.throughTailscale(context)} needsConsent=${VpnPause.needsConsent(context)}")
+                    VpnPause.begin(context)
+                    VpnPause.awaitGone(context)
+                    LinkBus.log("vpn: gone after ${since(start)}")
+                    delay(intent.getIntExtra("seconds", 4) * 1000L)
+                    start = SystemClock.elapsedRealtime()
+                    VpnPause.end(context)
+                    VpnPause.awaitBack(context)
+                    LinkBus.log("vpn: back after ${since(start)}")
+                }
+            }
+            // --ez on true: the user agrees to pausing Tailscale
+            "pausetailscale" -> CameraPrefs.update { it.copy(pauseTailscale = intent.getBooleanExtra("on", true)) }
             "getphotos" -> BackupController.getNow()
             "autobackup" -> BackupController.setAutomatic(intent.getBooleanExtra("on", true))
             // a server for tests: --es host 10.0.2.2 --ei port 2222 --es user test --es password ... --es dir /photos
@@ -160,5 +183,10 @@ class DebugReceiver : BroadcastReceiver() {
                 LinkService.start(context)
             }
         }
+    }
+
+    private companion object {
+        /** The latest "heard" ends the ones before it. */
+        val heardTurn = AtomicInteger()
     }
 }

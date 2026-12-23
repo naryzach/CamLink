@@ -46,6 +46,7 @@ android {
     sourceSets {
         getByName("shrunk") {
             kotlin.srcDir("src/debug/java")
+            res.srcDir("src/debug/res")
             manifest.srcFile("src/debug/AndroidManifest.xml")
         }
     }
