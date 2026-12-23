@@ -1,6 +1,7 @@
 package com.naryzach.camlink.gopro
 
 import android.net.Network
+import com.naryzach.camlink.link.VpnPause
 import java.io.IOException
 
 /** Opens the Wi-Fi side of a GoPro once the phone has joined the camera's network. */
@@ -32,7 +33,7 @@ object GoProConnector {
         }
         val message = last?.message.orEmpty()
         if (message.contains("EPERM") || message.contains("Operation not permitted")) {
-            return Result.Failed("Blocked by an active VPN (Tailscale). Open Tailscale → Settings → Split Tunneling and exclude CamLink, then tap Try again.")
+            return Result.Failed(VpnPause.BLOCKED)
         }
         return Result.Failed("Joined the GoPro's Wi-Fi, but the camera does not answer.")
     }

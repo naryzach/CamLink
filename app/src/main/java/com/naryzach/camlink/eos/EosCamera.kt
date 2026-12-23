@@ -30,6 +30,7 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         private set
     override var liveViewOn: Boolean = false
         private set
+    override val batteryPercent: Int? get() = _props.value[Eos.PROP_BATTERY_LEVEL]?.let(EosValues::batteryPercent)
 
     /** Opens the session and remote mode. Throws if the camera refuses a step. */
     fun open() {
@@ -208,9 +209,9 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     }
 
     /** Lists all photos and videos on [storageId] in a single bulk PTP call, newest first. */
-    override fun listMedia(storageId: Int): List<CameraMediaItem> {
+    override fun readMedia(storageId: Int): List<CameraMediaItem>? {
         val reply = client.operation(EosFiles.OP_EOS_GET_OBJECT_INFO_EX_64_LFN, storageId, 0, 0x200000)
-        if (!reply.ok) return emptyList()
+        if (!reply.ok) return null
         return EosFiles.parseObjectListEx64(reply.data)
             .filter { it.isMedia }
             .sortedWith(compareByDescending<CameraMediaItem> { it.epochSeconds }.thenByDescending { it.handle })
@@ -228,8 +229,8 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
 
     override fun thumbnail(item: CameraMediaItem): ByteArray? = getThumbnail(item.handle)
 
-    override fun download(item: CameraMediaItem, output: java.io.OutputStream, onProgress: (Long, Long) -> Unit): Boolean =
-        downloadObject(item.handle, item.sizeBytes, output, onProgress)
+    override fun download(item: CameraMediaItem, output: java.io.OutputStream, keepGoing: () -> Boolean, onProgress: (Long, Long) -> Unit): Boolean =
+        downloadObject(item.handle, item.sizeBytes, output, keepGoing, onProgress)
 
     override fun delete(item: CameraMediaItem): Boolean = deleteObject(item.handle)
 
@@ -241,11 +242,13 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         handle: Int,
         sizeBytes: Long,
         output: java.io.OutputStream,
+        keepGoing: () -> Boolean = { true },
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ): Boolean {
         val chunkSize = 0x200000 // 2 MB, matching EOS Utility
         var offset = 0L
         while (offset < sizeBytes) {
+            if (!keepGoing()) return false
             val want = minOf(chunkSize.toLong(), sizeBytes - offset).toInt()
             val offLow = (offset and 0xFFFF_FFFFL).toInt()
             val offHigh = (offset ushr 32).toInt()

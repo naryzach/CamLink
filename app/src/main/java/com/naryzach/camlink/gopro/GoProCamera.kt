@@ -22,6 +22,7 @@ class GoProCamera(
     override val brand = CameraBrand.GoPro
     override var model: String = ""
         private set
+    override val batteryPercent: Int? get() = status.batteryPercent
     override var liveViewOn = false
         private set
 
@@ -127,7 +128,7 @@ class GoProCamera(
         return listOfNotNull(GoProMedia.storage(status))
     }
 
-    override fun listMedia(storageId: Int): List<CameraMediaItem> = readCard().orEmpty()
+    override fun readMedia(storageId: Int): List<CameraMediaItem>? = readCard()
 
     /** Everything on the card, newest first, or null when the camera would not say. */
     private fun readCard(): List<CameraMediaItem>? {
@@ -170,8 +171,8 @@ class GoProCamera(
         return reply.body.takeIf { reply.ok && it.isNotEmpty() }
     }
 
-    override fun download(item: CameraMediaItem, output: OutputStream, onProgress: (Long, Long) -> Unit): Boolean {
-        val ok = http.download(pathOf(item.path), output, item.sizeBytes, onProgress)
+    override fun download(item: CameraMediaItem, output: OutputStream, keepGoing: () -> Boolean, onProgress: (Long, Long) -> Unit): Boolean {
+        val ok = http.download(pathOf(item.path), output, item.sizeBytes, keepGoing, onProgress)
         if (!ok) log("download ${item.path} did not complete")
         return ok
     }

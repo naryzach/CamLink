@@ -262,14 +262,17 @@ fun LiveScreen(onClose: () -> Unit) {
                     ) {
                         Text("Couldn't connect to camera", color = StudioText, style = MaterialTheme.typography.titleLarge)
                         Text(ui.message, color = StudioMuted, style = MaterialTheme.typography.bodyMedium)
+                        val vpn = rememberVpnAdvice(ui.message)
+                        if (vpn != null) Text(vpn.text, color = StudioMuted, style = MaterialTheme.typography.bodyMedium)
                         Button(
                             onClick = {
                                 snoozeCount = 0
+                                vpn?.accept()
                                 LiveController.retry(context)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = StudioAccent, contentColor = Color.Black),
                             modifier = Modifier.fillMaxWidth().height(48.dp),
-                        ) { Text("Try again", fontWeight = FontWeight.SemiBold) }
+                        ) { Text(vpn?.button ?: "Try again", fontWeight = FontWeight.SemiBold) }
                         if (canon) OutlinedButton(
                             onClick = { showEosDialog = true },
                             modifier = Modifier.fillMaxWidth().height(44.dp),

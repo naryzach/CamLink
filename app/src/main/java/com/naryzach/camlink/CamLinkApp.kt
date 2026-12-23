@@ -3,6 +3,10 @@ package com.naryzach.camlink
 import android.app.Application
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.link.VpnPause
+import com.naryzach.camlink.sync.BackupController
+import com.naryzach.camlink.sync.BackupSender
+import com.naryzach.camlink.sync.SyncPrefs
 import java.io.File
 
 class CamLinkApp : Application() {
@@ -11,8 +15,7 @@ class CamLinkApp : Application() {
         CameraPrefs.init(this)
         com.naryzach.camlink.data.PhotoStore.init(this)
         com.naryzach.camlink.edit.EditStore.init(this)
-        com.naryzach.camlink.sync.SyncPrefs.init(this)
-        com.naryzach.camlink.sync.AutoBackupController.init(this)
+        SyncPrefs.init(this)
         val file = File(filesDir, "camlink.log")
         LinkBus.fileSink = { line ->
             runCatching {
@@ -20,6 +23,9 @@ class CamLinkApp : Application() {
                 file.appendText(line + "\n")
             }
         }
+        VpnPause.end(this) // in case the app was killed while the phone was in the camera's network: it no longer is
+        BackupController.init(this)
+        BackupSender.init(this)
     }
 
     private companion object {

@@ -106,7 +106,7 @@ fun SettingsTab(p: PermissionActions) {
             initiallyExpanded = settings.camera == null,
         ) {
             Text(
-                "With Bluetooth paired, CamLink wakes 5 GHz Wi-Fi automatically (exclude CamLink in Tailscale → Split Tunneling). " +
+                "With Bluetooth paired, CamLink wakes 5 GHz Wi-Fi automatically. " +
                     "Saved EOS Utility Wi-Fi details are never tried automatically — they only pre-fill the manual EOS Utility prompt if you choose it.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

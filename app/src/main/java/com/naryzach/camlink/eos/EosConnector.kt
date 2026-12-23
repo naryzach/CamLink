@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import com.naryzach.camlink.link.VpnPause
 import com.naryzach.camlink.ptp.PtpIpClient
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -208,7 +209,7 @@ object EosConnector {
 
     /**
      * Finds a SocketFactory for an active internet-capable network (cellular, home Wi-Fi, or VPN),
-     * allowing SFTP backup uploads to proceed even while CamLink is also bound to the camera's no-internet SoftAP.
+     * so that the photos on the server can be looked at while CamLink is also bound to the camera's no-internet SoftAP.
      */
     @Suppress("DEPRECATION")
     fun findInternetSocketFactory(context: Context, wifiOnly: Boolean = false): SocketFactory? {
@@ -266,9 +267,7 @@ object EosConnector {
         }
         val msg = lastErr?.message.orEmpty()
         if (msg.contains("EPERM", ignoreCase = true) || msg.contains("Operation not permitted", ignoreCase = true)) {
-            return Result.Failed(
-                "Blocked by an active VPN (Tailscale). Open Tailscale → Settings → Split Tunneling and exclude CamLink, then tap Try again.",
-            )
+            return Result.Failed(VpnPause.BLOCKED)
         }
         return Result.Failed("Could not talk to the camera at $host: ${lastErr?.javaClass?.simpleName ?: ""} $msg".trim())
     }

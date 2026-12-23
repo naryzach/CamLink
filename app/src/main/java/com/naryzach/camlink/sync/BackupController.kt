@@ -1,0 +1,423 @@
+package com.naryzach.camlink.sync
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.media.AudioManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.PowerManager
+import android.os.SystemClock
+import com.naryzach.camlink.MainActivity
+import com.naryzach.camlink.camera.CameraBrand
+import com.naryzach.camlink.camera.RemoteCamera
+import com.naryzach.camlink.canon.CameraPower
+import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.eos.CameraWifiHub
+import com.naryzach.camlink.link.CameraCommand
+import com.naryzach.camlink.link.Heard
+import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.link.VpnPause
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.IOException
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlin.math.abs
+
+/**
+ * The backup of the camera's photos. It fetches what is new from the camera when neither the camera nor the phone is in use, and [BackupSender] takes
+ * it to the user's server. When to do that is decided in [BackupTrigger], what to fetch in [BackupPlan] and [BackupRun].
+ */
+object BackupController {
+    data class State(
+        val fetching: Boolean = false,
+        /** What it is doing, or what came of the last time. */
+        val message: String = "",
+        val isProblem: Boolean = false,
+        /** The how manieth file of how many. */
+        val number: Int = 0,
+        val total: Int = 0,
+        val bytes: Long = 0,
+        val totalBytes: Long = 0,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var app: Context
+
+    /** What has been fetched and not been sent yet. */
+    lateinit var queue: BackupQueue
+        private set
+    lateinit var ledger: BackupLedger
+        private set
+    private lateinit var queueDir: File
+
+    private val _ui = MutableStateFlow(State())
+    val ui: StateFlow<State> = _ui.asStateFlow()
+
+    private var job: Job? = null
+    private var after: Job? = null
+
+    @Volatile
+    private var stopAsked = false
+
+    /** The camera has taken a photo since the run began. */
+    @Volatile
+    private var shotMeanwhile = false
+    private var lookedAt = 0L
+
+    /** When everything on the cards was last known to be backed up. */
+    @Volatile
+    private var completeAt = -STILL_AWAKE_MS
+
+    fun init(context: Context) {
+        app = context.applicationContext
+        queueDir = File(app.filesDir, "backup_queue").apply { mkdirs() }
+        queue = BackupQueue(queueDir)
+        ledger = BackupLedger(File(app.filesDir, "backup_ledger.txt"))
+        scope.launch { LinkBus.heard.filterNotNull().collect(::onHeard) }
+        // a link that is up, and not only for the backup, means that the camera is in use
+        scope.launch {
+            combine(LinkBus.status.map { it.connected }, LinkBus.quiet) { connected, quiet -> connected && !quiet }.distinctUntilChanged()
+                .collectLatest { if (it) whileInUse() }
+        }
+        scope.launch { LinkBus.status.map { it.connected }.distinctUntilChanged().drop(1).collect { noteContact() } }
+        scope.launch {
+            CameraWifiHub.newPhotos.collect {
+                shotMeanwhile = true
+                somethingNew("a photo was taken")
+            }
+        }
+        scope.launch { CameraPrefs.settings.map { it.camera?.address }.distinctUntilChanged().drop(1).collect { somethingNew("another camera") } }
+    }
+
+    private fun log(line: String) = LinkBus.log("backup: $line")
+
+    /** Photos may be taken as long as the camera is in use, also after a look at its cards. Only right after it, the camera may just not be asleep yet. */
+    private suspend fun whileInUse() {
+        fun used() {
+            if (SystemClock.elapsedRealtime() - completeAt > STILL_AWAKE_MS) somethingNew("the camera is in use")
+        }
+        delay(3_000) // the two things that make "in use" change one after the other
+        SyncPrefs.remember { it.copy(notBefore = 0) } // whatever was in the way the last time, the battery for example, may be different now
+        try {
+            while (true) {
+                used()
+                delay(30_000)
+            }
+        } finally {
+            used()
+        }
+    }
+
+    // --- what the user asks for
+
+    fun setAutomatic(on: Boolean) {
+        if (on) {
+            decideStart()
+            SyncPrefs.setOptions { it.copy(automatic = true) }
+            SyncPrefs.remember { it.copy(somethingNew = true, failures = 0, emptyRuns = 0, notBefore = 0) }
+        } else {
+            SyncPrefs.setOptions { it.copy(automatic = false) }
+            BackupAlert.clear(app)
+        }
+        _ui.update { if (it.fetching) it else State() }
+    }
+
+    fun setVideos(on: Boolean) {
+        SyncPrefs.setOptions { it.copy(videos = on) }
+        if (on) somethingNew("videos too")
+    }
+
+    /** Fetches now, whatever else is going on. */
+    fun getNow() {
+        decideStart()
+        if (!vpnInTheWay()) start(byHand = true)
+    }
+
+    /** Says so when connecting to the camera would be for nothing. */
+    private fun vpnInTheWay(): Boolean {
+        if (_ui.value.fetching || !VpnPause.needsConsent(app)) return false
+        _ui.value = State(message = BackupTrigger.Wait.Vpn.words, isProblem = true)
+        return true
+    }
+
+    /** Leaves the photos on the cards alone that are older than today, after [getEverything]. */
+    fun onlyNew() {
+        SyncPrefs.setOptions { it.copy(sinceSec = -1) }
+        decideStart()
+    }
+
+    /** Fetches the photos too that are older than the backup. */
+    fun getEverything() {
+        if (_ui.value.fetching || vpnInTheWay()) return
+        SyncPrefs.setOptions { it.copy(sinceSec = 0) }
+        SyncPrefs.remember { it.copy(somethingNew = true, notBefore = 0) }
+        start(byHand = true, everything = true)
+    }
+
+    /** Stops the fetching. What has been fetched is sent, and the rest is fetched another time. */
+    fun stop() {
+        if (job?.isActive != true) return
+        stopAsked = true
+        // there is nobody to ask while it is still connecting
+        if (CameraWifiHub.state.value.phase != CameraWifiHub.PhaseState.Connected) CameraWifiHub.release(CameraWifiHub.Consumer.AutoBackup)
+    }
+
+    /** New means from today on, or from the last half day on when it is early in the morning. */
+    private fun decideStart() {
+        if (SyncPrefs.options.value.sinceSec >= 0) return
+        val today = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
+        SyncPrefs.setOptions { it.copy(sinceSec = minOf(today, System.currentTimeMillis() / 1000 - 12 * 3600)) }
+    }
+
+    // --- when to fetch without being asked
+
+    private fun onHeard(heard: Heard) {
+        val now = System.currentTimeMillis()
+        val memory = SyncPrefs.memory.value
+        when {
+            heard.power == CameraPower.On -> somethingNew("the camera is switched on")
+            memory.lastContact > 0 && BackupTrigger.mayHaveBeenUsed(now - memory.lastContact, memory.emptyRuns) -> somethingNew("the camera was out of reach")
+        }
+        if (abs(now - memory.lastContact) > CONTACT_EVERY_MS) noteContact()
+        // it says something several times a second
+        if (heard.atMs - lookedAt < LOOK_EVERY_MS || job?.isActive == true) return
+        lookedAt = heard.atMs
+        if (waitingFor() == null) start(byHand = false)
+    }
+
+    private fun noteContact() = SyncPrefs.remember { it.copy(lastContact = System.currentTimeMillis()) }
+
+    private fun somethingNew(why: String) {
+        if (!SyncPrefs.options.value.automatic || SyncPrefs.memory.value.somethingNew) return
+        log("there may be new photos: $why")
+        SyncPrefs.remember { it.copy(somethingNew = true) }
+    }
+
+    /** What an automatic run is waiting for. Null when it can start, or when there are none. */
+    fun waitingFor(): BackupTrigger.Wait? {
+        val options = SyncPrefs.options.value
+        val memory = SyncPrefs.memory.value
+        if (!options.automatic || !SyncPrefs.current.isConfigured || !memory.somethingNew) return BackupTrigger.Wait.NothingNew
+        val heard = LinkBus.heard.value
+        val now = SystemClock.elapsedRealtime()
+        val wait = BackupTrigger.decide(
+            BackupTrigger.Moment(
+                now = now,
+                somethingNew = true,
+                camera = heard?.power,
+                cameraSince = heard?.sinceMs ?: 0,
+                cameraHeard = heard?.atMs ?: 0,
+                linked = LinkBus.status.value.connected,
+                sleepsWhenOff = CameraPrefs.current.camera?.brand == CameraBrand.GoPro,
+                phoneInUse = phoneInUse(),
+                charging = charging(),
+                batteryPercent = batteryPercent(),
+                onlyWhileCharging = options.onlyWhileCharging,
+                // kept as the time of day, because it has to survive a restart of the phone; and that can be set wrong
+                notBefore = now + (memory.notBefore - System.currentTimeMillis()).coerceAtMost(LONGEST_PAUSE_MS),
+                room = queueDir.usableSpace > BackupRun.ROOM_TO_KEEP,
+                vpnInTheWay = VpnPause.needsConsent(app),
+            ),
+        )
+        return wait ?: if (showsCarScreen()) BackupTrigger.Wait.PhoneInUse else null
+    }
+
+    /** How the automatic backup stands, in words for the screens. Asks the system for a few things, so not on the screen's own thread. */
+    fun standing(): String {
+        val settings = CameraPrefs.current
+        return when {
+            !SyncPrefs.options.value.automatic -> ""
+            !SyncPrefs.current.isConfigured -> "Set up your server on the Sync page first."
+            settings.camera == null -> "Pair your camera on the Home page first."
+            !settings.keepOn -> "CamLink is turned off, so it cannot get new photos."
+            settings.paused -> "CamLink is paused, so it cannot get new photos."
+            else -> waitingFor()?.words ?: "Getting new photos in a moment."
+        }
+    }
+
+    private fun phoneInUse(): Boolean {
+        val unlocked = app.getSystemService(PowerManager::class.java).isInteractive && !app.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        return unlocked || app.getSystemService(AudioManager::class.java).mode != AudioManager.MODE_NORMAL // in a call
+    }
+
+    private fun charging(): Boolean = app.getSystemService(BatteryManager::class.java).isCharging
+
+    private fun batteryPercent(): Int = app.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).takeIf { it in 1..100 } ?: 100
+
+    /** Android Auto without a cable goes over Wi-Fi, and would break off. */
+    private fun showsCarScreen(): Boolean = runCatching {
+        app.contentResolver.query(Uri.parse("content://androidx.car.app.connection"), arrayOf("CarConnectionState"), null, null, null)?.use { it.moveToFirst() && it.getInt(0) == 2 }
+    }.getOrNull() == true
+
+    // --- fetching
+
+    @Synchronized
+    private fun start(byHand: Boolean, everything: Boolean = false) {
+        if (job?.isActive == true) return
+        after?.cancel()
+        stopAsked = false
+        shotMeanwhile = false
+        job = scope.launch { work(byHand, everything) }
+    }
+
+    private suspend fun work(byHand: Boolean, everything: Boolean) {
+        // the phone would fall asleep in the middle of it. Held for a while at a time, so that it ends in any case
+        val awake = app.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "camlink:fetch").apply { setReferenceCounted(false) }
+        awake.acquire(AWAKE_MS)
+        try {
+            if (everything) {
+                show("Checking what is on the server already…")
+                BackupSender.noteWhatIsThere()
+            }
+            show("Connecting to the camera…")
+            log("fetching ${if (byHand) "because you asked for it" else "by itself"}")
+            val result = fetch(byHand, awake)
+            conclude(result, byHand)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+            conclude(BackupRun.Result(0, 0, null, 0, null, e.message ?: e.javaClass.simpleName), byHand)
+        } finally {
+            LinkBus.setBackup("")
+            awake.release()
+        }
+        BackupSender.kick()
+        if (byHand) return
+        if (LinkBus.quiet.value) LinkBus.send(CameraCommand.Rest)
+        after = scope.launch { letRest() }
+    }
+
+    private suspend fun fetch(byHand: Boolean, awake: PowerManager.WakeLock): BackupRun.Result {
+        queue.clean()
+        val options = SyncPrefs.options.value
+        val reason = Reasons(byHand)
+        CameraWifiHub.acquire(app, CameraWifiHub.Consumer.AutoBackup, quiet = !byHand)
+        try {
+            var number = 0
+            return BackupRun(
+                Hub, queue, ledger, options.sinceSec, options.videos,
+                room = { queueDir.usableSpace },
+                stop = reason::toStop,
+                onProgress = { p ->
+                    if (p.number != number) {
+                        number = p.number
+                        awake.acquire(AWAKE_MS)
+                        LinkBus.setBackup("Getting photos: ${p.number} of ${p.total}")
+                    }
+                    _ui.value = State(true, "Getting ${p.name}", number = p.number, total = p.total, bytes = p.bytes, totalBytes = p.totalBytes)
+                },
+                log = ::log,
+            ).go()
+        } finally {
+            CameraWifiHub.release(CameraWifiHub.Consumer.AutoBackup)
+        }
+    }
+
+    /** The camera's shared session. A connection that was lost comes back by itself, or ends in [CameraWifiHub.PhaseState.Failed]. */
+    private object Hub : BackupRun.Session {
+        override suspend fun ready() {
+            val state = CameraWifiHub.state.first { it.phase != CameraWifiHub.PhaseState.Connecting }
+            when (state.phase) {
+                CameraWifiHub.PhaseState.Connected -> if (!_ui.value.message.startsWith("Getting")) show("Looking for new photos…")
+                CameraWifiHub.PhaseState.Failed -> throw IOException(state.message.ifEmpty { "The camera cannot be reached." })
+                else -> throw IOException("The connection to the camera was closed.")
+            }
+        }
+
+        override suspend fun <T> run(block: (RemoteCamera) -> T): T = CameraWifiHub.run(block)
+    }
+
+    /** Why a run has to stop. Asked several times a second. */
+    private class Reasons(private val byHand: Boolean) {
+        private val rule = StopRule(SystemClock.elapsedRealtime())
+        private var asked = 0L
+        private var askedCar = 0L
+        private var inCar = false
+        private var last: BackupRun.Stop? = null
+
+        fun toStop(cameraBattery: Int?): BackupRun.Stop? {
+            if (stopAsked) return BackupRun.Stop.ByHand
+            if (byHand) return if ((cameraBattery ?: 100) <= CAMERA_EMPTY) BackupRun.Stop.CameraBattery else null
+            if (shotMeanwhile || CameraWifiHub.othersThan(CameraWifiHub.Consumer.AutoBackup)) return BackupRun.Stop.CameraInUse
+            val now = SystemClock.elapsedRealtime()
+            if (now - asked < 1_000) return last
+            asked = now
+            if (now - askedCar > 10_000) {
+                askedCar = now
+                inCar = showsCarScreen()
+            }
+            // whoever has CamLink open sees what is going on, and can stop it
+            val inUse = inCar || (phoneInUse() && !MainActivity.onScreen)
+            last = rule.decide(now, inUse, cameraBattery, batteryPercent(), charging())
+            return last
+        }
+    }
+
+    private fun show(message: String) {
+        _ui.value = State(fetching = true, message = message)
+        LinkBus.setBackup(message)
+    }
+
+    private fun conclude(ended: BackupRun.Result, byHand: Boolean) {
+        val result = if (stopAsked) ended.because(BackupRun.Stop.ByHand) else ended
+        if (result.stop == BackupRun.Stop.CameraInUse) LinkBus.endQuiet() // it wants the phone's position now
+        SyncPrefs.remember { it.after(result, byHand, shotMeanwhile, System.currentTimeMillis()) }
+        val problem = result.problem
+        val fetched = if (result.fetched == 0) "" else "${photos(result.fetched)} fetched from the camera. "
+        val message = when {
+            problem != null -> fetched + problem
+            result.stop != null -> fetched + result.stop.words
+            result.fetched == 0 -> "There is nothing new on the camera."
+            else -> fetched.trim()
+        }
+        if (result.complete) completeAt = SystemClock.elapsedRealtime()
+        log(message + if (result.missing > 0) " (${result.missing} left)" else "")
+        _ui.value = State(message = message, isProblem = problem != null)
+        val failures = SyncPrefs.memory.value.failures
+        if (problem == null) {
+            BackupAlert.clear(app)
+        } else if (!byHand && failures >= BackupTrigger.TELL_AFTER) {
+            BackupAlert.show(app, "New photos could not be fetched from the camera. $problem")
+        }
+    }
+
+    /** A camera that was resting goes back to it when the backup lets go of it. If it does not, somebody has switched it on meanwhile. */
+    private suspend fun letRest() {
+        withTimeoutOrNull(BACK_TO_REST_MS) { LinkBus.status.first { !it.connected } } ?: log("the camera is still on, so it is being used")
+        LinkBus.endQuiet() // also when there never was a link: the next one is the user's
+    }
+
+    fun photos(n: Int): String = if (n == 1) "1 photo" else "$n photos"
+
+    private const val CONTACT_EVERY_MS = 5 * 60_000L
+    private const val LOOK_EVERY_MS = 3_000L
+    private const val LONGEST_PAUSE_MS = 12 * 3_600_000L
+    private const val AWAKE_MS = 15 * 60_000L
+    private const val BACK_TO_REST_MS = 60_000L
+
+    /** So long after a look at its cards a camera that was asleep may still be awake, without anybody using it. */
+    private const val STILL_AWAKE_MS = 90_000L
+
+    /** The camera's battery in percent at which it ends even when the user has asked for it. */
+    private const val CAMERA_EMPTY = 5
+}

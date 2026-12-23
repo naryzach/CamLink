@@ -39,9 +39,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
  * Single shared coordinator for the camera's Wi-Fi session: PTP/IP on a Canon, HTTP on a GoPro.
  *
  * Canon EOS cameras allow only ONE PTP/IP session at a time. Sharing this session across
- * Live View, Photos, and Auto-Backup eliminates session collisions (the Live View hang),
- * makes switching between Live View and Photos instant (0 ms), and lets new shots taken
- * on the camera trigger immediate full-quality auto-backup.
+ * Live View, Photos, and the backup eliminates session collisions (the Live View hang)
+ * and makes switching between Live View and Photos instant (0 ms).
  */
 object CameraWifiHub {
     enum class Consumer { LiveView, Photos, AutoBackup }
@@ -92,7 +91,11 @@ object CameraWifiHub {
     @Volatile
     private var liveViewWanted = false
 
-    private val commands = ConcurrentLinkedQueue<(RemoteCamera) -> Unit>()
+    /** The backup has come for new photos without anybody asking for it. */
+    @Volatile
+    private var quietBackup = false
+
+    private val commands = SessionQueue<RemoteCamera>()
     private val lowPriority = ConcurrentLinkedQueue<(RemoteCamera) -> Unit>()
 
     private val _state = MutableStateFlow(State())
@@ -104,15 +107,31 @@ object CameraWifiHub {
 
     private fun log(line: String) = LinkBus.log("camwifi: $line")
 
+    /** The phone is in the camera's network, or on its way into it or out of it: nothing else gets through. */
+    val busy: Boolean get() = _state.value.phase.let { it == PhaseState.Connecting || it == PhaseState.Connected }
+
+    /** Whether anything besides [consumer] uses the session. */
+    fun othersThan(consumer: Consumer): Boolean = synchronized(consumers) { consumers.any { it != consumer } }
+
+    /** Nobody but the backup needs the camera, and nobody has asked for the backup (see [LinkBus.quiet]). */
+    private fun quiet(): Boolean = quietBackup && !othersThan(Consumer.AutoBackup)
+
+    private fun add(consumer: Consumer) {
+        consumers.add(consumer)
+        if (!quiet()) LinkBus.endQuiet()
+    }
+
     /**
      * Ensures the shared Wi-Fi + PTP/IP session is active for [consumer].
      * If already connected, returns immediately with zero reconnect delay.
+     * [quiet] is for the backup when it comes by itself.
      */
     @Synchronized
-    fun acquire(context: Context, consumer: Consumer, autoStartLiveView: Boolean = false) {
+    fun acquire(context: Context, consumer: Consumer, autoStartLiveView: Boolean = false, quiet: Boolean = false) {
         val app = context.applicationContext
         appContext = app
-        consumers.add(consumer)
+        if (consumer == Consumer.AutoBackup) quietBackup = quiet
+        add(consumer)
         if (autoStartLiveView) liveViewWanted = true
         _state.update { it.copy(activeConsumers = consumers.toSet()) }
 
@@ -158,7 +177,7 @@ object CameraWifiHub {
     fun retry(context: Context, consumer: Consumer, autoStartLiveView: Boolean = false) {
         val app = context.applicationContext
         appContext = app
-        consumers.add(consumer)
+        add(consumer)
         if (autoStartLiveView) liveViewWanted = true
         requestedMode = ConnectMode.Auto
         teardownLocked(keepConsumers = true)
@@ -180,7 +199,7 @@ object CameraWifiHub {
         val app = context.applicationContext
         appContext = app
         CameraPrefs.update { it.copy(wifiSsid = ssid.trim(), wifiPass = password) }
-        consumers.add(consumer)
+        add(consumer)
         if (autoStartLiveView) liveViewWanted = true
         requestedMode = ConnectMode.DirectWifi
         teardownLocked(keepConsumers = true)
@@ -196,7 +215,7 @@ object CameraWifiHub {
     ) {
         val app = context.applicationContext
         appContext = app
-        consumers.add(consumer)
+        add(consumer)
         if (autoStartLiveView) liveViewWanted = true
         requestedMode = ConnectMode.CurrentWifi
         teardownLocked(keepConsumers = true)
@@ -223,6 +242,12 @@ object CameraWifiHub {
     fun enqueue(command: (RemoteCamera) -> Unit) {
         commands.add(command)
     }
+
+    /**
+     * Like [enqueue], but waits for the outcome. Throws an IOException when nothing is connected or the connection is lost meanwhile. An exception from
+     * [command] also ends the session, and the hub connects again.
+     */
+    suspend fun <T> run(command: (RemoteCamera) -> T): T = commands.run(command)
 
     /** Like [enqueue], for what only a Canon can do. Dropped when another make is connected. */
     fun enqueueEos(command: (EosCamera) -> Unit) = enqueue { (it as? EosCamera)?.let(command) }
@@ -343,16 +368,6 @@ object CameraWifiHub {
                     attempt = 0
                     runConnected(result.camera)
                     if (!currentCoroutineContext().isActive || consumers.isEmpty()) return
-                    _state.update {
-                        it.copy(
-                            phase = PhaseState.Connecting,
-                            message = "Camera connection dropped. Reconnecting…",
-                            liveViewOn = false,
-                            frame = null,
-                            goPro = null,
-                            connectingSinceMs = System.currentTimeMillis(),
-                        )
-                    }
                     releaseNetworkOnly(context)
                     delay(1_500)
                 }
@@ -453,7 +468,7 @@ object CameraWifiHub {
             _state.update { it.copy(phase = PhaseState.Connecting, message = "Waiting for camera Bluetooth…") }
             // The camera may be asleep or switched off (it can still hand over its pictures then), and CamLink leaves such a camera
             // alone. So ask it to connect anyway, whatever it last heard from the camera, and keep asking: the request is only
-            // heard while the link is waiting for the camera.
+            // heard while the link is waiting for the camera. For a backup that came by itself this happens without buzzing and GPS.
             val deadline = System.currentTimeMillis() + BLUETOOTH_WAIT_MS
             while (!LinkBus.status.value.connected && System.currentTimeMillis() < deadline) {
                 val ph = LinkBus.status.value.phase
@@ -461,7 +476,7 @@ object CameraWifiHub {
                 if (ph == Phase.BluetoothOff || ph == Phase.NeedsPermission || ph == Phase.NeedsRepair) {
                     return Attempt.Failed("Camera Bluetooth isn't active (${ph.title}). Check the Home tab$otherWay.")
                 }
-                LinkBus.wake()
+                LinkBus.wake(quiet())
                 delay(500)
             }
             if (!LinkBus.status.value.connected) {
@@ -496,6 +511,7 @@ object CameraWifiHub {
     }
 
     private suspend fun runConnected(camera: RemoteCamera) {
+        val session = commands.begin()
         try {
             _state.update {
                 it.copy(
@@ -581,6 +597,20 @@ object CameraWifiHub {
         } catch (e: Exception) {
             log("session ended: ${e.javaClass.simpleName} ${e.message ?: ""}")
         } finally {
+            // first the news, then the ones who wait for the camera: from the news they learn that it is coming back
+            if (currentCoroutineContext().isActive && consumers.isNotEmpty()) {
+                _state.update {
+                    it.copy(
+                        phase = PhaseState.Connecting,
+                        message = "Camera connection dropped. Reconnecting…",
+                        liveViewOn = false,
+                        frame = null,
+                        goPro = null,
+                        connectingSinceMs = System.currentTimeMillis(),
+                    )
+                }
+            }
+            commands.end(session)
             runCatching { camera.close() }
         }
     }

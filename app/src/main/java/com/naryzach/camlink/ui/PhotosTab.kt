@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
@@ -83,6 +84,8 @@ import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.eos.PhotosController
+import com.naryzach.camlink.sync.BackupController
+import com.naryzach.camlink.sync.BackupPlan.Companion.shot
 import com.naryzach.camlink.sync.NasBrowserController
 import com.naryzach.camlink.sync.RemoteFile
 import com.naryzach.camlink.sync.SyncPrefs
@@ -108,7 +111,8 @@ fun PhotosTab() {
     val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
     val nasUi by NasBrowserController.ui.collectAsStateWithLifecycle()
     val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
-    val backedUpCount = if (nasUi.loadedOnce) nasUi.files.size else savedPhotos.count { it.isBackedUp }
+    val onServer = rememberOnServer()
+    val backedUpCount = if (nasUi.loadedOnce && !nasUi.more) nasUi.files.size else maxOf(onServer, nasUi.files.size)
 
     // no big title: the bottom bar already says "Photos", and the pictures need the room
     Column(
@@ -163,7 +167,12 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
     }
 
     val downloadedNames = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone }.map { it.sourceFilename }.toSet() }
-    val backedUpNames = remember(savedPhotos) { savedPhotos.filter { it.isBackedUp }.map { it.sourceFilename }.toSet() }
+    val ledger = BackupController.ledger
+    val ledgerChanges by ledger.changes.collectAsStateWithLifecycle()
+    // looked up for all of them at once, and not while scrolling
+    val backedUp by produceState(emptySet<Int>(), ui.items, ledgerChanges) {
+        value = withContext(Dispatchers.Default) { ui.items.filter { ledger.find(it.shot())?.uploaded == true }.mapTo(HashSet()) { it.handle } }
+    }
 
     when (ui.phase) {
         PhotosController.Phase.Idle -> {
@@ -237,14 +246,17 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Could not connect", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(ui.message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val vpn = rememberVpnAdvice(ui.message)
+                    if (vpn != null) Text(vpn.text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(
                         onClick = {
                             snoozeCount = 0
+                            vpn?.accept()
                             PhotosController.retry(context)
                         },
                         modifier = Modifier.fillMaxWidth().height(46.dp),
                     ) {
-                        Text("Try again", maxLines = 1)
+                        Text(vpn?.button ?: "Try again", maxLines = 1)
                     }
                     if (canon) OutlinedButton(
                         onClick = { showEosDialog = true },
@@ -357,13 +369,12 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                     }
                     val selected = item.handle in selectedHandles
                     val downloaded = item.filename in downloadedNames
-                    val backedUp = item.filename in backedUpNames
                     CameraPhotoTile(
                         item = item,
                         thumbPath = ui.thumbPaths[item.handle],
                         selected = selected,
                         downloaded = downloaded,
-                        backedUp = backedUp,
+                        backedUp = item.handle in backedUp,
                         onClick = {
                             if (selectedHandles.isNotEmpty()) {
                                 selectedHandles = if (selected) selectedHandles - item.handle else selectedHandles + item.handle
@@ -395,7 +406,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
             start = items.indexOfFirst { it.handle == opened.handle }.coerceAtLeast(0),
             thumbPaths = ui.thumbPaths,
             onPhone = downloadedNames,
-            backedUp = backedUpNames,
+            backedUp = backedUp,
             selected = selectedHandles,
             downloadMode = settings.downloadMode,
             download = ui.download,
@@ -487,7 +498,7 @@ private fun CameraViewer(
     start: Int,
     thumbPaths: Map<Int, String>,
     onPhone: Set<String>,
-    backedUp: Set<String>,
+    backedUp: Set<Int>,
     selected: Set<Int>,
     downloadMode: String,
     download: PhotosController.DownloadProgress?,
@@ -504,11 +515,7 @@ private fun CameraViewer(
         title = { items.getOrNull(it)?.filename.orEmpty() },
         subtitle = { index ->
             items.getOrNull(index)?.let { item ->
-                val where = when (item.filename) {
-                    in backedUp -> "Backed up"
-                    in onPhone -> "On phone"
-                    else -> ""
-                }
+                val where = if (item.handle in backedUp) "Backed up" else if (item.filename in onPhone) "On phone" else ""
                 listOf(item.kind.badge, if (item.sizeBytes > 0) formatSize(item.sizeBytes) else "", whenText(item.epochSeconds), where).filter { it.isNotEmpty() }.joinToString(" · ")
             }.orEmpty()
         },
@@ -742,9 +749,7 @@ private fun ColumnScope.NasPhotosSection() {
     var viewing by rememberSaveable { mutableStateOf<String?>(null) } // the path on the NAS
 
     LaunchedEffect(cfg.host, cfg.remoteDir, cfg.isConfigured) {
-        if (cfg.isConfigured && !ui.loadedOnce && !ui.loading) {
-            NasBrowserController.refresh(context)
-        }
+        if (cfg.isConfigured) NasBrowserController.show(context)
     }
 
     if (!cfg.isConfigured) {
@@ -756,7 +761,7 @@ private fun ColumnScope.NasPhotosSection() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Connect your NAS", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Set up your Proxmox / SFTP server on the Sync tab to back up full-quality RAW & JPEG shots and browse them right here.",
+                    "Set up your server on the Sync tab. Your backed up photos can then be browsed right here.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -772,7 +777,7 @@ private fun ColumnScope.NasPhotosSection() {
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
-            (if (ui.loading) "Loading…" else "${ui.files.size} files") + " · ${cfg.host}:${cfg.remoteDir}",
+            (if (ui.loading) "Loading…" else if (ui.more) "The latest ${ui.files.size} files" else "${ui.files.size} files") + " · ${cfg.host}:${cfg.remoteDir}",
             style = MaterialTheme.typography.labelLarge,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -802,6 +807,9 @@ private fun ColumnScope.NasPhotosSection() {
 
     if (ui.notice.isNotEmpty()) {
         Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 2)
+    }
+    if (ui.error.isNotEmpty() && ui.files.isNotEmpty()) {
+        Text(ui.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
     }
 
     if (ui.saving) {
@@ -849,7 +857,7 @@ private fun ColumnScope.NasPhotosSection() {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("NAS folder is empty", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Turn on Auto-backup while shooting or tap \"Back up entire card\" on the Sync tab — photos will appear here and in Immich automatically.",
+                        "Switch the automatic backup on in the Sync tab, or tap \"Get new photos now\" there. The photos then show up here.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -867,7 +875,7 @@ private fun ColumnScope.NasPhotosSection() {
                 items(ui.files, key = { it.remotePath }) { file ->
                     val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
                     val editedAt = edited[editKey]
-                    val bmp by rememberTilePicture(ui.previewPaths[file.filename].orEmpty(), editKey, editedAt)
+                    val bmp by rememberTilePicture(ui.previewPaths[file.remotePath].orEmpty(), editKey, editedAt)
                     Box(
                         Modifier
                             .aspectRatio(1f)
@@ -921,6 +929,11 @@ private fun ColumnScope.NasPhotosSection() {
                                 .padding(2.dp),
                         )
                         if (editedAt != null) EditedMark()
+                    }
+                }
+                if (ui.more) item(span = { GridItemSpan(maxLineSpan) }) {
+                    OutlinedButton(onClick = { NasBrowserController.loadMore(context) }, enabled = !ui.loading, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (ui.loading) "Loading…" else "Show older ones", maxLines = 1)
                     }
                 }
             }
@@ -993,7 +1006,7 @@ private fun NasViewer(
                             onClick = {
                                 scope.launch {
                                     NasBrowserController.fetchOriginal(context, file).onSuccess { local ->
-                                        EditorController.open(context, PhotoFile(file.filename, file.sizeBytes, file.mtimeEpochSec, file = local, picture = previewPaths[file.filename].orEmpty()))
+                                        EditorController.open(context, PhotoFile(file.filename, file.sizeBytes, file.mtimeEpochSec, file = local, picture = previewPaths[file.remotePath].orEmpty()))
                                     }.onFailure { NasBrowserController.tell("Could not fetch ${file.filename}: ${it.message}") }
                                 }
                             },
@@ -1021,9 +1034,10 @@ private fun NasViewer(
         },
     ) { index, isCurrent ->
         val file = files[index]
-        val path = previewPaths[file.filename]
+        val path = previewPaths[file.remotePath]
         LaunchedEffect(file.remotePath, isCurrent) {
-            if (isCurrent && (path == null || !File(path).isFile)) {
+            // the backup leaves only a small picture of what it has sent
+            if (isCurrent && !NasBrowserController.isLarge(path)) {
                 errors.remove(file.remotePath)
                 NasBrowserController.loadPreview(context, file).onFailure { errors[file.remotePath] = it.message ?: "Could not load preview." }
             }
@@ -1035,7 +1049,10 @@ private fun NasViewer(
         val image = changed ?: bmp
         val error = errors[file.remotePath]
         when {
-            image != null -> Image(bitmap = image, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            image != null -> {
+                Image(bitmap = image, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                if (openingFile == file.remotePath) LinearProgressIndicator(progress = { progress }, modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+            }
             error != null -> Text(error, style = MaterialTheme.typography.bodyMedium, color = Color(0xFFB0B8C5), modifier = Modifier.padding(24.dp))
             isCurrent -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 CircularProgressIndicator(color = Color.White)
@@ -1044,7 +1061,7 @@ private fun NasViewer(
                     style = MaterialTheme.typography.bodySmall,
                     color = Color(0xFFB0B8C5),
                 )
-                if (openingFile == file.filename && progress > 0f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(0.6f))
+                if (openingFile == file.remotePath && progress > 0f) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(0.6f))
             }
             else -> Icon(Icons.Filled.Photo, contentDescription = null, tint = Color(0xFFB0B8C5), modifier = Modifier.size(48.dp))
         }

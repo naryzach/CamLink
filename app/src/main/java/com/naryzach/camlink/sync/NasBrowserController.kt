@@ -3,9 +3,8 @@ package com.naryzach.camlink.sync
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.naryzach.camlink.data.Hex
 import com.naryzach.camlink.data.PhotoStore
-import com.naryzach.camlink.eos.CameraWifiHub
-import com.naryzach.camlink.eos.EosConnector
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.media.Cr3Extractor
 import kotlinx.coroutines.CoroutineScope
@@ -19,13 +18,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.security.MessageDigest
 
 data class NasUiState(
     val loading: Boolean = false,
     val loadedOnce: Boolean = false,
+    /** What has been read of the folder on the server so far, newest first. */
     val files: List<RemoteFile> = emptyList(),
-    /** filename -> local cached preview/thumbnail JPEG path for fast grid & viewer rendering. */
+    /** There are older photos on the server than the ones in [files]. */
+    val more: Boolean = false,
+    /** Path on the server -> local picture of it for the grid and the viewer. */
     val previewPaths: Map<String, String> = emptyMap(),
+    /** The path on the server of the file that is being fetched for the viewer. */
     val openingFile: String? = null,
     val downloadProgress: Float = 0f,
     val saving: Boolean = false,
@@ -34,117 +39,140 @@ data class NasUiState(
 )
 
 /**
- * Browses and views photos backed up to the user's SFTP/NAS folder directly inside CamLink.
- * Uses local thumbnails from [PhotoStore] when available, and caches on-demand JPEG previews
- * (extracting embedded 6000x4000 JPEGs from Canon .CR3 files automatically via [Cr3Extractor]).
+ * Browses and views the photos on the user's server right inside CamLink. The backup leaves a small picture of everything it sends; larger ones are
+ * fetched when a photo is opened (from a Canon RAW file, the full size JPEG in it).
  */
 object NasBrowserController {
-    /** How many originals to keep for the editor. */
+    /** How many originals to keep for the editor, and how many large pictures for the viewer. */
     private const val KEPT_ORIGINALS = 3
+    private const val KEPT_PREVIEWS = 40
+
+    /** How many files to read at a time. */
+    private const val PAGE = 200
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _ui = MutableStateFlow(NasUiState())
     val ui: StateFlow<NasUiState> = _ui.asStateFlow()
+    private var walk: NasWalk? = null
 
-    private fun previewDir(context: Context): File =
-        File(context.applicationContext.filesDir, "nas_previews").apply { mkdirs() }
+    /** The backup has added something since the folder was read. */
+    @Volatile
+    private var outdated = false
 
-    private fun previewFileFor(context: Context, filename: String): File {
-        val safe = filename.replace("/", "_").replace("\\", "_")
-        return File(previewDir(context), "$safe.preview.jpg")
+    /** The server and folder that the files were read from. */
+    private var origin = ""
+
+    /** The name for a local file that belongs to the one at [path] on the server. Photos of different days can have the same name. */
+    private fun key(path: String): String = Hex.encode(MessageDigest.getInstance("SHA-256").digest(path.toByteArray()).copyOf(12))
+
+    private fun previewFile(context: Context, path: String) = File(File(context.cacheDir, "nas_previews").apply { mkdirs() }, key(path) + ".jpg")
+    private fun thumbFile(context: Context, path: String) = File(File(context.cacheDir, "nas_thumbs").apply { mkdirs() }, key(path) + ".jpg")
+
+    /** Whether [path], from [NasUiState.previewPaths], is good enough for the whole screen. */
+    fun isLarge(path: String?): Boolean = path != null && File(path).let { it.isFile && it.parentFile?.name == "nas_previews" }
+
+    /** Keeps the small picture of a photo that has just been sent. */
+    fun keepThumb(context: Context, path: String, thumb: File) {
+        thumb.copyTo(thumbFile(context, path), overwrite = true)
     }
 
-    private fun internetFactoryIfCameraBound(context: Context): javax.net.SocketFactory? {
-        val phase = CameraWifiHub.state.value.phase
-        return if (phase == CameraWifiHub.PhaseState.Connected || phase == CameraWifiHub.PhaseState.Connecting) {
-            EosConnector.findInternetSocketFactory(context, wifiOnly = false)
-        } else null
+    fun outdated() {
+        outdated = true
     }
 
-    fun refresh(context: Context) {
+    /** Reads the folder again if that is worth it. */
+    fun show(context: Context) {
+        if (!_ui.value.loading && (!_ui.value.loadedOnce || outdated || origin != originOf(SyncPrefs.current))) refresh(context)
+    }
+
+    private fun originOf(config: SftpConfig) = "${config.username}@${config.host}:${config.port}${config.folder}"
+
+    fun refresh(context: Context) = load(context, fromTheStart = true)
+
+    /** Reads on, to older photos. */
+    fun loadMore(context: Context) = load(context, fromTheStart = false)
+
+    private fun load(context: Context, fromTheStart: Boolean) {
         val app = context.applicationContext
-        SyncPrefs.init(app)
-        PhotoStore.init(app)
-        val cfg = SyncPrefs.current
-        if (!cfg.isConfigured) {
-            _ui.update { it.copy(loading = false, error = "Configure your NAS / SFTP server on the Sync tab first.") }
+        val config = SyncPrefs.current
+        if (!config.isConfigured) {
+            _ui.update { it.copy(loading = false, error = "Set up your server on the Sync page first.") }
             return
         }
         if (_ui.value.loading) return
-        _ui.update { it.copy(loading = true, error = "", notice = "") }
+        val other = origin != originOf(config)
+        origin = originOf(config)
+        _ui.update { it.copy(loading = true, error = "", notice = "", files = if (other) emptyList() else it.files, more = it.more && !other) }
         scope.launch {
-            val sf = internetFactoryIfCameraBound(app)
-            when (val res = SftpClient.listFiles(cfg, socketFactory = sf)) {
-                is SftpClient.ListResult.Ok -> {
-                    if (cfg.hostFingerprint.isEmpty()) {
-                        SyncPrefs.save(app, cfg.copy(hostFingerprint = res.fingerprint, remoteDir = res.remoteDir))
-                    }
-                    val mergedPreviews = buildPreviewIndex(app, res.files)
-                    _ui.update {
-                        it.copy(
-                            loading = false,
-                            loadedOnce = true,
-                            files = res.files,
-                            previewPaths = mergedPreviews,
-                            error = "",
-                        )
-                    }
+            try {
+                if (fromTheStart) {
+                    outdated = false
+                    walk = NasWalk(config.folder)
                 }
-                is SftpClient.ListResult.Failed -> {
-                    LinkBus.log("nas list failed: ${res.reason}")
-                    _ui.update { it.copy(loading = false, loadedOnce = true, error = res.reason) }
-                }
+                val going = walk ?: return@launch
+                val found = open(app).use { going.next(it, PAGE) }
+                val files = if (fromTheStart) found else _ui.value.files + found
+                _ui.update { it.copy(files = files, more = !going.finished, previewPaths = previews(app, files)) }
+            } catch (e: Exception) {
+                val why = SftpClient.explain(e)
+                LinkBus.log("nas list failed: $why")
+                if (fromTheStart) outdated = true
+                _ui.update { it.copy(error = why) }
+            } finally {
+                _ui.update { it.copy(loading = false, loadedOnce = true) }
             }
         }
     }
 
-    /**
-     * Ensures a viewable JPEG preview exists locally for [file] and returns its local path,
-     * downloading from the NAS (and extracting the embedded JPEG for .CR3 RAW files) on first open.
-     */
+    private fun open(context: Context): SftpSession {
+        val config = SyncPrefs.current
+        if (!config.isConfigured) throw IOException("Set up your server on the Sync page first.")
+        return SftpSession.open(config, BackupSender.factory()).also { session ->
+            if (config.hostFingerprint.isEmpty()) SyncPrefs.update(context) { it.copy(hostFingerprint = session.fingerprint) }
+        }
+    }
+
+    /** Copies [file] to [to] and shows how far it is. */
+    private fun fetch(context: Context, file: RemoteFile, to: File) = open(context).use { session ->
+        to.parentFile?.mkdirs()
+        to.outputStream().use { out ->
+            session.fetch(file.remotePath, out) { done, total -> _ui.update { it.copy(downloadProgress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f) } }
+        }
+    }
+
+    private fun tidy(dir: File, keep: Int) = dir.listFiles().orEmpty().sortedByDescending { it.lastModified() }.drop(keep).forEach { it.delete() }
+
+    /** A picture of [file] large enough for the viewer, fetched from the server the first time. Gives its local path. */
     suspend fun loadPreview(context: Context, file: RemoteFile): Result<String> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
-        val cached = previewFileFor(app, file.filename)
-        if (cached.isFile && cached.length() > 1024) {
-            _ui.update { it.copy(previewPaths = it.previewPaths + (file.filename to cached.absolutePath)) }
-            return@withContext Result.success(cached.absolutePath)
+        val preview = previewFile(app, file.remotePath)
+        if (preview.length() > 1024) {
+            preview.setLastModified(System.currentTimeMillis())
+            _ui.update { it.copy(previewPaths = it.previewPaths + (file.remotePath to preview.absolutePath)) }
+            return@withContext Result.success(preview.absolutePath)
         }
-        if (file.isVideo) {
-            return@withContext Result.failure(IllegalStateException("Video previews aren't rendered inline — tap Save to phone to play it."))
-        }
-        val cfg = SyncPrefs.current
-        if (!cfg.isConfigured) return@withContext Result.failure(IllegalStateException("NAS not configured."))
-
-        _ui.update { it.copy(openingFile = file.filename, downloadProgress = 0f, notice = "") }
-        val tmpDir = File(app.cacheDir, "nas_dl_tmp").apply { mkdirs() }
-        val tmpFile = File(tmpDir, file.filename.replace("/", "_"))
+        if (file.isVideo) return@withContext Result.failure(IOException("Videos are not played here. Save it to the phone to watch it."))
+        _ui.update { it.copy(openingFile = file.remotePath, downloadProgress = 0f, notice = "") }
+        val original = File(app.cacheDir, "nas_dl_tmp/" + key(file.remotePath))
         try {
-            val sf = internetFactoryIfCameraBound(app)
-            val dl = SftpClient.downloadFile(cfg, file.remotePath, tmpFile, socketFactory = sf) { done, total ->
-                val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-                _ui.update { it.copy(downloadProgress = p) }
+            fetch(app, file, original)
+            val ready = when {
+                file.extLower == "cr3" -> preview.outputStream().use { Cr3Extractor.extractJpeg(original, it) }
+                file.isJpeg || file.isHeif -> decodeAndSavePreview(original, preview)
+                else -> false
             }
-            when (dl) {
-                is SftpClient.DownloadResult.Failed -> return@withContext Result.failure(IllegalStateException(dl.reason))
-                is SftpClient.DownloadResult.Ok -> {
-                    val ready = if (file.extLower == "cr3") {
-                        FileOutputStream(cached).use { out -> Cr3Extractor.extractJpeg(tmpFile, out) }
-                    } else if (file.isJpeg || file.isHeif) {
-                        decodeAndSavePreview(tmpFile, cached)
-                    } else {
-                        false
-                    }
-                    if (!ready || !cached.isFile || cached.length() < 1024) {
-                        cached.delete()
-                        return@withContext Result.failure(IllegalStateException("Could not decode preview for ${file.filename}."))
-                    }
-                    _ui.update { it.copy(previewPaths = it.previewPaths + (file.filename to cached.absolutePath)) }
-                    Result.success(cached.absolutePath)
-                }
+            if (!ready || preview.length() < 1024) {
+                preview.delete()
+                return@withContext Result.failure(IOException("There is no picture to show for ${file.filename}."))
             }
+            tidy(preview.parentFile!!, KEPT_PREVIEWS)
+            _ui.update { it.copy(previewPaths = it.previewPaths + (file.remotePath to preview.absolutePath)) }
+            Result.success(preview.absolutePath)
+        } catch (e: Exception) {
+            Result.failure(IOException(SftpClient.explain(e), e))
         } finally {
-            tmpFile.delete()
+            original.delete()
             _ui.update { it.copy(openingFile = null, downloadProgress = 0f) }
         }
     }
@@ -153,26 +181,20 @@ object NasBrowserController {
     suspend fun fetchOriginal(context: Context, file: RemoteFile): Result<File> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         val dir = File(app.cacheDir, "nas_originals").apply { mkdirs() }
-        val local = File(dir, "${file.sizeBytes}_" + file.filename.replace("/", "_").replace("\\", "_"))
+        val local = File(dir, "${key(file.remotePath)}_${file.sizeBytes}_" + SftpSession.safeName(file.filename))
         if (local.isFile && local.length() == file.sizeBytes) {
             local.setLastModified(System.currentTimeMillis())
             return@withContext Result.success(local)
         }
-        val cfg = SyncPrefs.current
-        if (!cfg.isConfigured) return@withContext Result.failure(IllegalStateException("NAS not configured."))
-        if (_ui.value.saving) return@withContext Result.failure(IllegalStateException("Another download is still running."))
+        if (_ui.value.saving) return@withContext Result.failure(IOException("Another download is still running."))
         _ui.update { it.copy(saving = true, downloadProgress = 0f, notice = "") }
         val part = File(local.path + ".part")
         try {
-            dir.listFiles().orEmpty().sortedByDescending { it.lastModified() }.drop(KEPT_ORIGINALS - 1).forEach { it.delete() }
-            val dl = SftpClient.downloadFile(cfg, file.remotePath, part, socketFactory = internetFactoryIfCameraBound(app)) { done, total ->
-                val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-                _ui.update { it.copy(downloadProgress = p) }
-            }
-            when (dl) {
-                is SftpClient.DownloadResult.Failed -> Result.failure(IllegalStateException(dl.reason))
-                is SftpClient.DownloadResult.Ok -> if (part.renameTo(local)) Result.success(local) else Result.failure(IllegalStateException("The phone's storage is full."))
-            }
+            tidy(dir, KEPT_ORIGINALS - 1)
+            fetch(app, file, part)
+            if (part.renameTo(local)) Result.success(local) else Result.failure(IOException("The phone's storage is full."))
+        } catch (e: Exception) {
+            Result.failure(IOException(SftpClient.explain(e), e))
         } finally {
             part.delete()
             _ui.update { it.copy(saving = false, downloadProgress = 0f) }
@@ -182,89 +204,51 @@ object NasBrowserController {
     /** Says something about the last action, where the outcome of saving is shown. */
     fun tell(notice: String) = _ui.update { it.copy(notice = notice) }
 
-    /** Downloads [file] from the NAS and saves it to the phone's gallery/Downloads (JPEG extracted or original). */
+    /** Saves [file] to the phone's gallery or downloads, as it is or as the JPEG in it. */
     fun saveToPhone(context: Context, file: RemoteFile, convertRawToJpeg: Boolean) {
         if (_ui.value.saving) return
         val app = context.applicationContext
-        val cfg = SyncPrefs.current
-        if (!cfg.isConfigured) return
-        _ui.update { it.copy(saving = true, downloadProgress = 0f, notice = "Downloading ${file.filename} from NAS…") }
+        _ui.update { it.copy(saving = true, downloadProgress = 0f, notice = "Fetching ${file.filename}…") }
         scope.launch {
-            val tmpDir = File(app.cacheDir, "nas_save_tmp").apply { mkdirs() }
-            val rawTmp = File(tmpDir, file.filename.replace("/", "_"))
-            val jpgTmp = File(tmpDir, file.filename.substringBeforeLast('.') + ".JPG")
-            try {
-                val sf = internetFactoryIfCameraBound(app)
-                val dl = SftpClient.downloadFile(cfg, file.remotePath, rawTmp, socketFactory = sf) { done, total ->
-                    val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
-                    _ui.update { it.copy(downloadProgress = p) }
-                }
-                when (dl) {
-                    is SftpClient.DownloadResult.Failed -> {
-                        _ui.update { it.copy(saving = false, notice = "Download failed: ${dl.reason}") }
-                    }
-                    is SftpClient.DownloadResult.Ok -> {
-                        val saved = if (file.extLower == "cr3" && convertRawToJpeg) {
-                            val ok = FileOutputStream(jpgTmp).use { out -> Cr3Extractor.extractJpeg(rawTmp, out) }
-                            if (ok) {
-                                // Also populate preview cache for instant viewing later
-                                runCatching { jpgTmp.copyTo(previewFileFor(app, file.filename), overwrite = true) }
-                                PhotoStore.saveToGallery(
-                                    context = app,
-                                    sourceFile = jpgTmp,
-                                    sourceFilename = file.filename,
-                                    displayName = jpgTmp.name,
-                                    mimeType = "image/jpeg",
-                                    formatBadge = "JPG",
-                                    takenEpochSec = file.mtimeEpochSec,
-                                )
-                            } else null
-                        } else {
-                            PhotoStore.saveToGallery(
-                                context = app,
-                                sourceFile = rawTmp,
-                                sourceFilename = file.filename,
-                                displayName = file.filename,
-                                mimeType = file.mimeType,
-                                formatBadge = file.formatBadge,
-                                takenEpochSec = file.mtimeEpochSec,
-                            )
-                        }
-                        if (saved != null) {
-                            PhotoStore.markBackedUp(saved.id, file.remotePath)
-                            val updatedPreviews = buildPreviewIndex(app, _ui.value.files)
-                            _ui.update {
-                                it.copy(
-                                    saving = false,
-                                    previewPaths = updatedPreviews,
-                                    notice = "Saved ${saved.filename} to phone.",
-                                )
-                            }
-                        } else {
-                            _ui.update { it.copy(saving = false, notice = "Could not save ${file.filename} to phone.") }
-                        }
-                    }
-                }
+            val dir = File(app.cacheDir, "nas_save_tmp")
+            val original = File(dir, SftpSession.safeName(file.filename))
+            val jpeg = File(dir, original.nameWithoutExtension + ".JPG")
+            val asJpeg = file.extLower == "cr3" && convertRawToJpeg
+            val notice = try {
+                fetch(app, file, original)
+                val ready = !asJpeg || FileOutputStream(jpeg).use { Cr3Extractor.extractJpeg(original, it) }
+                val saved = if (!ready) null else PhotoStore.saveToGallery(
+                    context = app,
+                    sourceFile = if (asJpeg) jpeg else original,
+                    sourceFilename = file.filename,
+                    displayName = if (asJpeg) jpeg.name else file.filename,
+                    mimeType = if (asJpeg) "image/jpeg" else file.mimeType,
+                    formatBadge = if (asJpeg) "JPG" else file.formatBadge,
+                    takenEpochSec = file.mtimeEpochSec,
+                )
+                // it comes from the server, so it does not have to go there
+                saved?.let { PhotoStore.markBackedUp(it.id, file.remotePath) }
+                if (saved != null) "Saved ${saved.filename} to phone." else "Could not save ${file.filename} to phone."
+            } catch (e: Exception) {
+                "Could not save ${file.filename}: ${SftpClient.explain(e)}"
             } finally {
-                rawTmp.delete()
-                jpgTmp.delete()
+                original.delete()
+                jpeg.delete()
             }
+            _ui.update { it.copy(saving = false, notice = notice, previewPaths = previews(app, it.files)) }
         }
     }
 
-    private fun buildPreviewIndex(context: Context, remoteFiles: List<RemoteFile>): Map<String, String> {
-        val localThumbs = PhotoStore.items.value
-            .filter { it.thumbPath.isNotEmpty() && File(it.thumbPath).isFile }
-            .associateBy({ it.filename.lowercase() }, { it.thumbPath })
-        val out = mutableMapOf<String, String>()
-        for (rf in remoteFiles) {
-            val cached = previewFileFor(context, rf.filename)
-            when {
-                cached.isFile && cached.length() > 1024 -> out[rf.filename] = cached.absolutePath
-                else -> localThumbs[rf.filename.lowercase()]?.let { out[rf.filename] = it }
+    /** The best picture there is on the phone for each of [files]. */
+    private fun previews(context: Context, files: List<RemoteFile>): Map<String, String> {
+        val saved = PhotoStore.items.value.filter { it.remotePath.isNotEmpty() && it.thumbPath.isNotEmpty() }.associate { it.remotePath to it.thumbPath }
+        return buildMap {
+            for (file in files) {
+                val path = file.remotePath
+                val local = listOf(previewFile(context, path), thumbFile(context, path)).firstOrNull { it.length() > 64 }?.path ?: saved[path]?.takeIf { File(it).isFile }
+                if (local != null) put(path, local)
             }
         }
-        return out
     }
 
     private fun decodeAndSavePreview(source: File, dest: File): Boolean = runCatching {

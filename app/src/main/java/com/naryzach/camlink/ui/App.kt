@@ -58,9 +58,12 @@ private enum class Tab(val label: String, val icon: ImageVector) {
     Settings("Settings", Icons.Filled.Settings),
 }
 
-/** The whole app: four tabs and, in the middle of the bar, the Live View button accessible from every tab. */
+/**
+ * The whole app: four tabs and, in the middle of the bar, the Live View button accessible from every tab. [openSync] asks for the Sync tab once;
+ * [onSyncOpened] says that it is there.
+ */
 @Composable
-fun CamLinkRoot() {
+fun CamLinkRoot(openSync: Boolean = false, onSyncOpened: () -> Unit = {}) {
     val p = rememberPermissionActions()
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
     val status by LinkBus.status.collectAsStateWithLifecycle()
@@ -83,6 +86,14 @@ fun CamLinkRoot() {
                 haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                 LinkBus.send(CameraCommand.TakePhoto)
             }
+        }
+    }
+
+    LaunchedEffect(openSync) {
+        if (openSync) {
+            tab = Tab.Sync
+            liveOpen = false
+            onSyncOpened()
         }
     }
 
@@ -134,7 +145,7 @@ fun CamLinkRoot() {
                     }
                     Tab.Photos -> PhotosTab()
                     Tab.Sync -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        SyncTab()
+                        SyncTab(p)
                     }
                     Tab.Settings -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         SettingsTab(p)

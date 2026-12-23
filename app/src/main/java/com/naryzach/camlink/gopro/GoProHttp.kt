@@ -59,7 +59,7 @@ class GoProHttp(
     }
 
     /** Copies a file into [output]. True only when every byte the camera announced has arrived. */
-    fun download(path: String, output: OutputStream, knownSize: Long, onProgress: (Long, Long) -> Unit): Boolean {
+    fun download(path: String, output: OutputStream, knownSize: Long, keepGoing: () -> Boolean = { true }, onProgress: (Long, Long) -> Unit): Boolean {
         val connection = connect(path, DOWNLOAD_TIMEOUT_MS)
         try {
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return false
@@ -77,6 +77,7 @@ class GoProHttp(
                     if (done - reported >= PROGRESS_STEP) {
                         reported = done
                         onProgress(done, maxOf(total, done))
+                        if (!keepGoing()) return false
                     }
                 }
             }

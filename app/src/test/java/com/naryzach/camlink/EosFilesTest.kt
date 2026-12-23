@@ -9,6 +9,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
 
 class EosFilesTest {
     @Test
@@ -45,7 +48,7 @@ class EosFilesTest {
                 "3c000000000008600100010001300000010000001100000000000000000000000000000000000860" +
                 "4d4953430000000000000000000000009046bb68",
         )
-        val items = EosFiles.parseObjectListEx64(raw)
+        val items = EosFiles.parseObjectListEx64(raw, ZoneOffset.UTC)
         assertEquals(2, items.size)
         assertEquals("DCIM", items[0].filename)
         assertEquals(0x50000000, items[0].handle)
@@ -53,6 +56,17 @@ class EosFilesTest {
         assertFalse(items[0].isMedia)
         assertEquals(0x68bb4690L, items[0].epochSeconds)
         assertEquals("MISC", items[1].filename)
+    }
+
+    @Test
+    fun `the list's times are the camera's clock, not UTC`() {
+        val clock = Instant.parse("2026-12-22T18:30:05Z").epochSecond.toInt() // 18:30:05 on the camera
+        val record = ByteBuffer.allocate(4 + 60).order(ByteOrder.LITTLE_ENDIAN)
+        record.putInt(1).putInt(60).putInt(0x51900001).putInt(0x10001).putShort(0xB108.toShort())
+        "IMG_0001.CR3".toByteArray().copyInto(record.array(), 4 + 40)
+        record.putInt(4 + 56, clock)
+        val item = EosFiles.parseObjectListEx64(record.array(), ZoneId.of("America/Denver")).single()
+        assertEquals(Instant.parse("2026-12-23T01:30:05Z").epochSecond, item.epochSeconds)
     }
 
     @Test

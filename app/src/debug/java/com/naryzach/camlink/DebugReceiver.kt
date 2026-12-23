@@ -3,21 +3,28 @@ package com.naryzach.camlink
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
 import com.naryzach.camlink.camera.CameraBrand
+import com.naryzach.camlink.canon.CameraPower
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.Hex
 import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
+import com.naryzach.camlink.sync.BackupController
+import com.naryzach.camlink.sync.BackupSender
+import com.naryzach.camlink.sync.SftpConfig
+import com.naryzach.camlink.sync.SyncPrefs
 import java.util.UUID
+import kotlin.concurrent.thread
 
 /**
  * Debug builds only. Examples (from a computer with adb):
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op explore
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op write --es chr 00020002 --es hex 0a
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op on
- * In place of taps: on, off, pause, resume, wake (connect to a sleeping camera), photosopen, photosleave.
+ * In place of taps: on, off, pause, resume, wake (connect to a sleeping camera), photosopen, photosleave, getphotos, autobackup (--ez on true).
  */
 class DebugReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -113,6 +120,38 @@ class DebugReceiver : BroadcastReceiver() {
                         it.withCamera(SavedCamera("02:00:00:00:00:01", "Pretend GoPro", -1, "00".repeat(16), paired = true, brand = CameraBrand.GoPro))
                     }
                 }
+            }
+            // what a camera says about itself: --es power on|asleep|off, for the next --ei seconds 120, and for the last --ei since 70 seconds already
+            "heard" -> {
+                val power = when (intent.getStringExtra("power")) {
+                    "on" -> CameraPower.On
+                    "asleep" -> CameraPower.AutoPowerOff
+                    else -> CameraPower.SwitchedOff
+                }
+                val now = SystemClock.elapsedRealtime()
+                val until = now + intent.getIntExtra("seconds", 120) * 1000L
+                LinkBus.stoppedListening()
+                LinkBus.heard(power, now - intent.getIntExtra("since", 0) * 1000L)
+                thread {
+                    while (SystemClock.elapsedRealtime() < until) {
+                        LinkBus.heard(power, SystemClock.elapsedRealtime())
+                        Thread.sleep(2_000)
+                    }
+                    LinkBus.stoppedListening()
+                }
+            }
+            "getphotos" -> BackupController.getNow()
+            "autobackup" -> BackupController.setAutomatic(intent.getBooleanExtra("on", true))
+            // a server for tests: --es host 10.0.2.2 --ei port 2222 --es user test --es password ... --es dir /photos
+            "server" -> {
+                SyncPrefs.save(
+                    context,
+                    SftpConfig(
+                        host = intent.getStringExtra("host").orEmpty(), port = intent.getIntExtra("port", 22), username = intent.getStringExtra("user").orEmpty(),
+                        password = intent.getStringExtra("password").orEmpty(), remoteDir = intent.getStringExtra("dir") ?: "/photos",
+                    ),
+                )
+                BackupSender.test()
             }
             "photosopen" -> com.naryzach.camlink.eos.PhotosController.connect(context.applicationContext)
             "photosleave" -> com.naryzach.camlink.eos.PhotosController.leave()

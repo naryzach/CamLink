@@ -367,7 +367,7 @@ object PhotosController {
         }
         _ui.update { it.copy(download = null, notice = msg) }
         log("download batch done: $msg")
-        if (savedCount > 0) com.naryzach.camlink.sync.SyncController.scheduleAutoSync(context)
+        if (savedCount > 0) com.naryzach.camlink.sync.BackupSender.kick()
         // not from here: this runs on the camera session that disconnecting closes
         if (leaveWhenDone) scope.launch { if (leaveWhenDone) disconnect() }
     }

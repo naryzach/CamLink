@@ -52,7 +52,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
-import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.Settings
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.link.GeoText
@@ -61,7 +60,7 @@ import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.LinkService
 import com.naryzach.camlink.link.Phase
 import com.naryzach.camlink.link.SentFix
-import com.naryzach.camlink.sync.AutoBackupController
+import com.naryzach.camlink.sync.BackupController
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.delay
 
@@ -78,8 +77,7 @@ fun HomeTab(
     val status by LinkBus.status.collectAsStateWithLifecycle()
     val wifiHub by CameraWifiHub.state.collectAsStateWithLifecycle()
     val syncConfig by SyncPrefs.config.collectAsStateWithLifecycle()
-    val autoUi by AutoBackupController.ui.collectAsStateWithLifecycle()
-    val savedPhotos by PhotoStore.items.collectAsStateWithLifecycle()
+    val backup by SyncPrefs.options.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val now = rememberNow()
 
@@ -87,7 +85,7 @@ fun HomeTab(
     val links = if (goPro) "Bluetooth" else "Bluetooth & GPS"
     val wifiActive = wifiHub.phase == CameraWifiHub.PhaseState.Connected
     val shutterReady = status.connected && !settings.paused
-    val backedUpCount = remember(savedPhotos) { savedPhotos.count { it.isBackedUp } }
+    val backedUpCount = rememberOnServer()
 
     Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -169,15 +167,12 @@ fun HomeTab(
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 if (syncConfig.isConfigured) {
+                    val standing = rememberStanding()
                     SwitchRow(
-                        "Auto-backup while shooting",
-                        if (syncConfig.autoBackupWhileShooting)
-                            autoUi.statusMessage.ifEmpty { "Backing up full-quality originals to ${syncConfig.host}" }
-                        else
-                            "Pulls every full-quality shot to ${syncConfig.host} as you shoot." +
-                                if (goPro) " Keeps the GoPro awake with its Wi-Fi on, which drains its battery faster." else "",
-                        syncConfig.autoBackupWhileShooting,
-                    ) { AutoBackupController.setLiveAutoBackup(context, it) }
+                        "Back up new photos by itself",
+                        status.backup.ifEmpty { standing.ifEmpty { "Gets them from the camera once it is switched off, and sends them to ${syncConfig.host}." } },
+                        backup.automatic,
+                    ) { BackupController.setAutomatic(it) }
                 } else {
                     Row(
                         Modifier
@@ -188,8 +183,8 @@ fun HomeTab(
                     ) {
                         Icon(Icons.Filled.CloudSync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Column(Modifier.weight(1f)) {
-                            Text("Set up full-quality auto-backup", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                            Text("Back up RAW/JPEG shots to your SFTP server as you shoot.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Set up automatic backup", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            Text("New photos go to your own server by themselves, in full quality.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         TextButton(onClick = onOpenSync) { Text("Set up", maxLines = 1) }
                     }

@@ -30,6 +30,7 @@ object GoProProtocol {
     val MANAGEMENT_REPLY: UUID = gp("0092")
 
     const val CMD_SHUTTER = 0x01
+    const val CMD_SLEEP = 0x05
     const val CMD_SET_TIME = 0x0D
     const val CMD_SET_LOCAL_TIME = 0x0F
     const val CMD_WIFI = 0x17
@@ -49,6 +50,9 @@ object GoProProtocol {
     const val KEEP_ALIVE_MS = 3_000L
 
     fun shutter(on: Boolean): ByteArray = byteArrayOf(CMD_SHUTTER.toByte(), 1, if (on) 1 else 0)
+
+    /** The camera switches itself off, as with its button, and ends the connection. */
+    fun sleep(): ByteArray = byteArrayOf(CMD_SLEEP.toByte())
 
     fun wifi(on: Boolean): ByteArray = byteArrayOf(CMD_WIFI.toByte(), 1, if (on) 1 else 0)
 

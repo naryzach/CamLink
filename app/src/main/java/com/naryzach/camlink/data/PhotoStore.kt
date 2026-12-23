@@ -28,23 +28,20 @@ data class SavedPhoto(
     val sizeBytes: Long,
     val takenEpochSec: Long,
     val downloadedAtSec: Long,
-    /** MediaStore content:// URI when saved to phone gallery/Downloads (empty for backup-only staged originals). */
+    /** MediaStore content:// URI in the phone's gallery or Downloads. Empty for originals that an older version sent to the server only. */
     val contentUri: String,
     /** Small cached JPEG thumbnail path inside app filesDir for instant grid display. */
     val thumbPath: String = "",
     val backedUpAtSec: Long = 0L,
     val remotePath: String = "",
-    /** Temporary local file path in files/backup_staging/ awaiting SFTP upload (auto-deleted after backup). */
-    val stagedPath: String = "",
 ) {
     val isBackedUp: Boolean get() = backedUpAtSec > 0L
     val isOnPhone: Boolean get() = contentUri.isNotEmpty()
-    val hasLocalSource: Boolean get() = contentUri.isNotEmpty() || (stagedPath.isNotEmpty() && File(stagedPath).isFile)
 }
 
 /**
- * Tracks photos downloaded to this phone and full-quality originals queued/backed up to the user's server.
- * Persisted as JSON in `files/photo_catalog.json`.
+ * Tracks the photos that were downloaded to this phone, and which of them are on the user's server. The backup of the camera's own files has
+ * [com.naryzach.camlink.sync.BackupLedger]. Persisted as JSON in `files/photo_catalog.json`.
  */
 object PhotoStore {
     private val _items = MutableStateFlow<List<SavedPhoto>>(emptyList())
@@ -52,7 +49,6 @@ object PhotoStore {
 
     private lateinit var catalogFile: File
     private lateinit var thumbDir: File
-    private lateinit var stagingDir: File
     private var initialized = false
 
     @Synchronized
@@ -61,72 +57,11 @@ object PhotoStore {
         val app = context.applicationContext
         catalogFile = File(app.filesDir, "photo_catalog.json")
         thumbDir = File(app.filesDir, "photo_thumbs").apply { mkdirs() }
-        stagingDir = File(app.filesDir, "backup_staging").apply { mkdirs() }
+        // two folders of older versions. The first stays as long as there is something in it; the second had previews, which are in the cache now
+        File(app.filesDir, "backup_staging").delete()
+        File(app.filesDir, "nas_previews").deleteRecursively()
         _items.value = load()
         initialized = true
-    }
-
-    /** True when the original full-quality camera file [sourceFilename] is already backed up or queued for backup. */
-    fun isFullQualityTracked(sourceFilename: String): Boolean =
-        _items.value.any {
-            it.sourceFilename.equals(sourceFilename, ignoreCase = true) &&
-                it.filename.equals(sourceFilename, ignoreCase = true) &&
-                (it.isBackedUp || it.hasLocalSource)
-        }
-
-    /** True when the original full-quality camera file [sourceFilename] has been verified on the SFTP server. */
-    fun isFullQualityBackedUp(sourceFilename: String): Boolean =
-        _items.value.any {
-            it.sourceFilename.equals(sourceFilename, ignoreCase = true) &&
-                it.filename.equals(sourceFilename, ignoreCase = true) &&
-                it.isBackedUp
-        }
-
-    /**
-     * Stages an untouched full-quality original file from the camera in app storage for SFTP backup
-     * (without cluttering the phone gallery). Once SFTP upload succeeds, the staging file is deleted automatically.
-     */
-    fun stageForBackup(
-        context: Context,
-        sourceFile: File,
-        sourceFilename: String,
-        mimeType: String,
-        formatBadge: String,
-        takenEpochSec: Long,
-        thumbJpeg: ByteArray? = null,
-    ): SavedPhoto? {
-        init(context)
-        val safeName = sourceFilename.replace("/", "_").replace("\\", "_")
-        val id = "orig_${System.currentTimeMillis()}_${safeName.hashCode().toUInt()}"
-        val dest = File(stagingDir, "${id}_$safeName")
-        val moved = sourceFile.renameTo(dest)
-        if (!moved) {
-            runCatching {
-                FileInputStream(sourceFile).use { input ->
-                    FileOutputStream(dest).use { out -> input.copyTo(out, 65_536) }
-                }
-            }.onFailure {
-                dest.delete()
-                return null
-            }
-            sourceFile.delete()
-        }
-        val savedThumb = saveThumb(id, thumbJpeg, if (mimeType == "image/jpeg") dest else null)
-        val photo = SavedPhoto(
-            id = id,
-            sourceFilename = sourceFilename,
-            filename = sourceFilename,
-            mimeType = mimeType,
-            formatBadge = formatBadge,
-            sizeBytes = dest.length(),
-            takenEpochSec = takenEpochSec,
-            downloadedAtSec = System.currentTimeMillis() / 1000L,
-            contentUri = "",
-            thumbPath = savedThumb,
-            stagedPath = dest.absolutePath,
-        )
-        addOrUpdate(photo)
-        return photo
     }
 
     /** Saves [sourceFile] into Android's MediaStore (`Pictures/CamLink`, `Movies/CamLink`, or `Download/CamLink`) and records it. */
@@ -205,11 +140,7 @@ object PhotoStore {
     fun markBackedUp(id: String, remotePath: String) {
         val now = System.currentTimeMillis() / 1000L
         val next = _items.value.map {
-            if (it.id == id) {
-                // Delete temporary staging copy once verified on SFTP server so phone storage stays clean
-                if (it.stagedPath.isNotEmpty()) runCatching { File(it.stagedPath).delete() }
-                it.copy(backedUpAtSec = now, remotePath = remotePath, stagedPath = "")
-            } else it
+            if (it.id == id) it.copy(backedUpAtSec = now, remotePath = remotePath) else it
         }
         _items.value = next
         save(next)
@@ -248,9 +179,8 @@ object PhotoStore {
                     thumbPath = o.optString("thumbPath", ""),
                     backedUpAtSec = o.optLong("backedUpAtSec", 0L),
                     remotePath = o.optString("remotePath", ""),
-                    stagedPath = o.optString("stagedPath", ""),
                 )
-            }
+            }.filter { it.isOnPhone || it.isBackedUp } // an older version also listed originals here that it had yet to send
         }.getOrDefault(emptyList())
     }
 
@@ -271,7 +201,6 @@ object PhotoStore {
                     put("thumbPath", p.thumbPath)
                     put("backedUpAtSec", p.backedUpAtSec)
                     put("remotePath", p.remotePath)
-                    put("stagedPath", p.stagedPath)
                 },
             )
         }

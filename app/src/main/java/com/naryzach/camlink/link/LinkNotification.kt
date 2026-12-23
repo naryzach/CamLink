@@ -41,6 +41,7 @@ class LinkNotification(private val context: Context) {
         // while the camera sleeps or is off the button connects anyway, which is what the Resume action does
         val paused = settings.paused || asleep
         val text = when {
+            status.backup.isNotEmpty() -> status.backup
             settings.paused -> "Paused" + (camera?.let { " · $it" } ?: "")
             asleep -> status.phase.title + (camera?.let { " · $it" } ?: "")
             status.phase == Phase.Sending -> "Sending GPS to ${camera ?: "the camera"}"
@@ -67,6 +68,7 @@ class LinkNotification(private val context: Context) {
                 serviceAction(2, if (paused) LinkService.ACTION_RESUME else LinkService.ACTION_PAUSE),
             )
             .addAction(0, "Turn off", serviceAction(1, LinkService.ACTION_STOP))
+            .apply { if (status.backup.isNotEmpty()) addAction(0, "Stop backup", serviceAction(3, LinkService.ACTION_STOP_BACKUP)) }
             .build()
     }
 

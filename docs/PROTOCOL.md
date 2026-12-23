@@ -92,8 +92,9 @@ The camera answers every start with `[1, 7]` (busy) in two situations (R6 Mark I
 - **Pre-join wait:** The camera reports `waitMs = 6000`, but Android's `WifiNetworkSpecifier` actively scans until the beacon appears. Waiting only `1200 ms` after `[2, 3]` Ready lets Android catch the very first beacon, shaving ~4–5 s off join time.
 - **Zero-tap auto-join:** Pinning `setBssid(MacAddress.fromString(bssid))` on `WifiNetworkSpecifier` makes Android remember the user's approval after the very first tap—all subsequent joins happen with zero prompts.
 - **OnePlus / OxygenOS quirk:** `Settings$NetworkRequestDialogActivity` is `singleTop`. If an old stale picker task is left open in Recents, it can silently swallow new `requestNetwork` callbacks (`No callback registered`).
-- **Always-on VPNs (Tailscale):** Non-bypassable VPNs block `bindProcessToNetwork()` / socket routing to the no-internet camera AP (`EPERM`). CamLink must be excluded in Tailscale's App-based split tunneling.
-- **Dual-network SFTP while shooting:** Even while CamLink is connected to the camera's no-internet 5 GHz SoftAP, `EosConnector.findInternetSocketFactory()` finds an active internet/VPN `Network` (cellular, home Wi-Fi, or VPN) and passes its `SocketFactory` into JSch (`session.setSocketFactory(...)`), allowing live SFTP uploads while shooting.
+- **Always-on VPNs (Tailscale):** Non-bypassable VPNs block `bindProcessToNetwork()` / socket routing to the no-internet camera AP (`EPERM`). An app that is excluded in Tailscale's app-based split tunneling is let through, but cannot reach a server inside the tailnet. `VpnPause` therefore asks Tailscale to disconnect before the hand-off and to connect again after it, with the broadcasts `com.tailscale.ipn.DISCONNECT_VPN` and `CONNECT_VPN` to `com.tailscale.ipn/.IPNReceiver`.
+- **Joining without anybody at the phone:** a request with SSID and BSSID that was approved once joins without a dialog, but according to Android's source only if a scan from about the last 30 s has seen the AP. So the backup scans first (`LinkService`, 4 scans in 2 minutes are allowed).
+- **Two networks at a time:** while the process is bound to the camera's AP, `EosConnector.findInternetSocketFactory()` gives sockets on another `Network` with internet (cellular, for example), to try out the server from the Sync page. The backup sends only after the camera's AP has been left.
 
 ---
 
@@ -119,7 +120,7 @@ Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will ei
    - Send `InitCommandRequest` (type 1) with the decoded 16-byte GUID and UTF-16LE `Build.MODEL`.
    - Expect `InitCommandAck` (type 2) with connection number, then open the event socket and send `InitEventRequest` (type 3) → `InitEventAck` (type 4).
    - Total post-Wi-Fi PTP/IP + EOS session open time on R6 Mark II: **~858 ms**.
-6. **Single-session rule:** Canon cameras allow only **one** active PTP/IP connection. `CameraWifiHub` serializes all commands, Live View frames, thumbnail fetches, downloads, and event polls on one shared `EosCamera` instance so Live View, Photos, and Auto-Backup never collide.
+6. **Single-session rule:** Canon cameras allow only **one** active PTP/IP connection. `CameraWifiHub` serializes all commands, Live View frames, thumbnail fetches, downloads, and event polls on one shared `EosCamera` instance so Live View, Photos, and the backup never collide.
 
 ---
 
@@ -148,6 +149,7 @@ Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will ei
 - `0x915B` (`EOS_TouchAfPosition`, `type=3, x, y` in `6000×4000`): moves touch-AF point to tapped location (`0x2001` OK on R6 II); follow with `0x9154` to focus
 - `0x9160` (`EOS_AfCancel`): cancels active autofocus (`0x2001` OK on R6 II)
 - Additional verified R6 II changeable properties: `0xD108` AF Operation (`0`=One-Shot, `1`=AI Focus, `2`=Servo), `0xD10A` Color Temp (`2500K–10000K`), `0xD10B`/`0xD10C` WB Shift B↔A & M↔G (`-9..+9`), `0xD10D`/`0xD10E` WB Bracket, `0xD10F` Color Space (`1`=sRGB, `2`=Adobe RGB), `0xD110` Picture Style (`0x81..0x88`, `0x21..0x23`), `0xD114` Auto Power Off, `0xD11B` Available Shots, `0xD126` Flash Exp Comp, `0xD178` High ISO NR, `0xD194` Aspect Ratio (`0`=3:2, `1`=1.6× Crop, `2`=1:1, `7`=4:3, `13`=16:9), `0xD1C1` Auto Lighting Optimizer, `0xD1D9` AE Bracketing.
+- `0xD111` Battery, in the steps of gPhoto2's `config.c`: `0` low, `5` 25 %, `1` 50 %, `4` 75 %, `2` full (only `2` was seen on the R6 II)
 - Remote shutter in Live View: enter remote shooting (`0x9114(1)`, `0x9189(1)`, `0x9189(2)`), then `0x9128(3, 0)` press → hold → `0x9129(3)` release
 
 ### Card Browsing, Thumbnails & Fast Downloads
@@ -163,12 +165,12 @@ Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will ei
     - `+24`: `u64 fileSize`
     - `+32`: `u32 parentHandle`
     - `+40`: ASCII NUL-terminated filename (`recSize - 44` bytes)
-    - `+(recSize - 4)`: `u32 unixTimestamp`
+    - `+(recSize - 4)`: `u32` time on the camera's clock, written as if that were UTC (compared with the photos' own data on the R6 II). `CameraClock.trueTime` makes it a true time
 - `0x910A` (`EOS_GetThumbEx`, `handle, 0x32000`) with fallback to standard `0x100A` (`GetThumb`)
 - `0x9174` (`EOS_GetPartialObjectEx64`, `handle, offsetLow, chunkSize, offsetHigh, 0`): 2 MB (`0x200000`) streaming chunks, sustained **~74.4 Mbps** on 5 GHz (16.4 MB `.CR3` in 1.76 s)
 - `0x1008` (`GetObjectInfo`, `handle`): standard PTP single-object metadata (storageId, format, size, UTF-16LE filename, capture timestamp) used for ~5 ms lookups on live capture events
 
-### Live Capture Events (Auto-Backup While Shooting)
+### Live Capture Events
 Inside `0x9116` (`EOS_GetEvent`) responses (`[size: u32, type: u32, payload...]`, terminated by `type == 0`):
 - `0xC189`: `PropChanged(prop, value)`
 - `0xC18A`: `AvailList(prop, values...)`
@@ -235,6 +237,7 @@ Seen on the R6 II (2026-12-07):
 **What matters for GPS:**
 - The camera hangs up (`status 19`) when its auto power off fires, even while positions are being written, and advertises "asleep" a few seconds later.
 - **Connecting to a sleeping camera wakes it.** Reconnecting after every hang-up, or leaving an `autoConnect` request pending, keeps it awake indefinitely. Connect only when the advertisement says on.
+- **The backup uses that on purpose** (measured on the R6 II, 2026-12-23): a camera that is switched off hands over its card as well. From waking it to the Bluetooth link takes about 9 s, to the joined Wi-Fi another 23 s. After CamLink has let go of it, a switched off camera says "switched off" again within about 11 s. A sleeping one hangs up by itself after 36 to 40 s, is not heard for 28 to 90 s, and then says "asleep".
 - Whether the advertisement is merely present says nothing: a sleeping camera advertises too, and Android's presence reports for it come and go.
 
 ---
@@ -267,6 +270,7 @@ CamLink's sequence on every connection:
 - **Shutter:** `01 01 01` starts, `01 01 00` stops. The recording status is asked for first, since the same button does both.
 - **Wi-Fi:** `17 01 01` on, `17 01 00` off. The answer only means the command was accepted; the network is up when status 69 turns `1`.
 - **Keep-alive:** `5B 01 42` every 3 s, sent only while the Wi-Fi is in use, so the camera's own auto power off still works the rest of the time.
+- **Sleep:** `05` without parameters (`SLEEP` in GoPro's Python SDK). The backup sends it to a camera that it has woken itself.
 
 ### Advertisement
 
@@ -289,6 +293,6 @@ The camera is `10.5.5.9:8080` on its own network. Every command is an HTTP GET; 
 
 ### To check on a real camera
 
-- **Times in the media list** are taken to be local time written as if it were UTC. That comes from a single report for a HERO12 (gopro/OpenGoPro issue 585). If downloads are off by the time zone, look at `GoProMedia.trueTime`.
+- **Times in the media list** are taken to be local time written as if it were UTC. That comes from a single report for a HERO12 (gopro/OpenGoPro issue 585). If downloads are off by the time zone, look at `CameraClock.trueTime`.
 - **`.GPR` files:** the documents do not say whether they can be downloaded. CamLink asks for the first one and hides them all if the camera does not have it.
 - **MISSION 1:** the documents describe a second set of status commands with two-byte ids for some newer cameras. CamLink uses the one-byte ones.

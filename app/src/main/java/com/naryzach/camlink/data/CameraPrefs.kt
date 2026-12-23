@@ -53,6 +53,8 @@ data class Settings(
     val initPath: Boolean = true,
     /** How RAW (.CR3) photos are saved when downloaded: "jpeg" (convert to full-res JPEG), "raw" (keep CR3), or "both". */
     val downloadMode: String = "jpeg",
+    /** Switch Tailscale off while the phone is in the camera's network (see [com.naryzach.camlink.link.VpnPause]). Only the user turns this on. */
+    val pauseTailscale: Boolean = false,
 ) {
     /** Every paired camera, the one in use first. */
     val allCameras: List<SavedCamera> get() = listOfNotNull(camera) + otherCameras
@@ -162,6 +164,7 @@ object CameraPrefs {
             cameraIp = prefs.getString("camera_ip", "") ?: "",
             initPath = prefs.getBoolean("init_path", true),
             downloadMode = prefs.getString("download_mode", "jpeg") ?: "jpeg",
+            pauseTailscale = prefs.getBoolean("pause_tailscale", false),
         )
     }
 
@@ -179,6 +182,7 @@ object CameraPrefs {
             putString("camera_ip", s.cameraIp)
             putBoolean("init_path", s.initPath)
             putString("download_mode", s.downloadMode)
+            putBoolean("pause_tailscale", s.pauseTailscale)
             remove("idle_minutes") // from the app's own sleep timer, replaced by listening to the camera
             putString("other_cameras", SavedCameras.encode(s.otherCameras))
             val camera = s.camera

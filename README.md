@@ -15,7 +15,7 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
 - **Zero-Tap 5 GHz Wi-Fi Handoff (Plus From-Scratch Pairing & Direct Wi-Fi)**
   - Automatically retrieves the camera's 5 GHz WPA3/WPA2 Wi-Fi credentials over BLE and joins with zero typing or prompts after first approval.
   - Supports **from-scratch BLE pairing** matching Camera Connect's exact GATT sequence, as well as **direct Wi-Fi** (SSID + password or IP) with no Bluetooth required.
-  - Unified [CameraWifiHub](app/src/main/java/com/naryzach/camlink/eos/CameraWifiHub.kt) shares one PTP/IP session across Live View, Photos, and Auto-Backup—switching between Photos and Live View is instant (`0 ms`).
+  - Unified [CameraWifiHub](app/src/main/java/com/naryzach/camlink/eos/CameraWifiHub.kt) shares one PTP/IP session across Live View, Photos, and the backup—switching between Photos and Live View is instant (`0 ms`).
 - **Live View, Tap-to-Focus & Pro Studio Controls**
   - Persistent center bottom-bar **Live View** button accessible from every tab.
   - Auto-starts Live View with tap-to-focus (animated reticle), live 256-bin histogram, rule-of-thirds grid, 1×/5×/10× zoom, double-ring shutter dock, automatic camera clock sync, and 4-tab Pro control deck (Exposure, Focus + manual focus pad, Color, Camera).
@@ -27,11 +27,10 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
   - Browse, view full-screen previews (including `.CR3` RAW extraction), and re-download photos straight from your SFTP/NAS folder—plus 1-tap launch into an optional web gallery (such as **Immich**).
 - **Photo Editor for RAW and JPEG**
   - An **Edit** button in the **Phone** and **NAS** viewers opens a full editor with exposure, curves, color, detail, crop and presets for `.CR3`, `.DNG`, GoPro `.GPR`, JPEG, HEIF, PNG and WebP; see [Photo editor](#photo-editor).
-- **Full-Quality SFTP Auto-Backup**
-  - Generic SFTP backup to any SSH server (NAS, Proxmox, Linux, Windows OpenSSH) over Tailscale, home Wi-Fi, or cellular.
-  - **Auto-backup while shooting:** Watches live `ObjectAdded` events from the camera, pulls untouched full-quality originals (`.CR3` / `.JPG` / `.HIF` / `.MP4`), uploads over your active internet/VPN network (or queues via WorkManager for Wi-Fi), and cleans up temporary staging copies after verified upload.
-  - **Back up entire card:** One-tap catch-up for all un-backed-up originals across the camera's SD cards (with remote NAS deduplication so files already on the NAS are never re-uploaded).
-  - Android Keystore AES-256-GCM credential encryption, Password or SSH private key auth (with 1-tap key file import), TOFU SHA-256 host-key pinning, and atomic `.part` → final uploads.
+- **Automatic Backup to Your Own Server**
+  - New photos go to your own server by themselves, in full quality, so nothing has to be uploaded to image.canon; see [Automatic backup](#automatic-backup).
+  - Any server with SSH works (NAS, Proxmox, Linux, Windows OpenSSH), at home or over Tailscale.
+  - The password or SSH key is stored encrypted (Android Keystore, AES-256-GCM), and the server's own key is remembered from the first connection on.
 
 ## GoPro cameras
 
@@ -45,13 +44,46 @@ Written against GoPro's documentation for the **HERO9 Black (firmware 1.70 or ne
 | Camera Wi-Fi switched on over Bluetooth and joined automatically | yes | yes |
 | Live View | with focus, zoom steps and exposure settings | video preview, Video/Photo/Time lapse, zoom, recording time |
 | Photos: browse, view, download, delete | yes | yes, including bursts, `.360` and (where the camera hands them out) `.GPR` RAW files |
-| Auto-backup while shooting | yes | yes, but it keeps the GoPro awake with its Wi-Fi on, which drains the battery faster |
+| [Automatic backup](#automatic-backup) | yes, once the camera is switched off | yes, once the GoPro is asleep; it is woken for that and sent back to sleep |
 | Camera clock set from the phone | yes | yes |
 
 - **Pairing:** on the GoPro, swipe down and open *Preferences → Connections → Connect Device → GoPro Quik App* (names differ a little between models). Close GoPro Quik on the phone, then choose **GoPro** under **Pair your camera** and tap **Pair camera**.
 - **Several cameras:** pair as many as you like. CamLink connects to one at a time; pick it with **Switch** on the Home tab or **Use** in Settings. The others stay paired.
 - **Asleep or off:** switching a GoPro off with its button is the same as sleep. It can be woken over Bluetooth for about 8 hours after that; later, or after its battery was out, switch it on by hand.
 - **Preview port:** GoPro sends the preview to UDP port 8554. If GoPro Quik is running it may hold that port; close it.
+
+## Automatic backup
+
+Meant to take the place of the camera's automatic upload to image.canon. Set up your server on the **Sync** page, tap **Save and test**, and switch on **Back up new photos by itself**. From then on:
+
+1. Take photos as usual. Nothing happens while you use the camera or the phone.
+2. Once the camera has been switched off for a minute (or has been asleep for ten) and the phone is locked, CamLink wakes the camera over Bluetooth, joins its Wi-Fi and copies the new photos to the phone. The camera then goes back to its rest.
+3. Back in a normal Wi-Fi, the phone sends them to your server, into one folder a day (`photos/2026/2026-12-23/IMG_1234.CR3`), and deletes its copies.
+
+- **It gives way.** Unlock the phone, take a photo or open Photos or Live View, and it stops and goes on later. It also stops when the camera's or the phone's battery gets low. **Get new photos now** on the Sync page fetches them at once, whatever else is going on.
+- **What is new:** everything from the day on which you switched the backup on. Older photos stay on the card until you tap **Back them up too**; for a full card, copying it to the server with a computer is quicker, and CamLink then only fetches what is missing there.
+- **Nothing on the server is ever replaced or deleted.** Cameras start their numbers again after 9999, so another photo with the same name becomes `IMG_1234_2.CR3`. While a file is being sent its name starts with a dot and ends in `.part`; if the connection breaks, sending goes on where it stopped.
+- **The phone has to be near the camera**, with CamLink switched on and not paused. While it fetches, the phone is not in its usual Wi-Fi.
+- **Videos** are left out unless you switch them on, because of their size.
+- **Mobile data** is only used if you turn off **Send over Wi-Fi only**, or tap **Send now**.
+
+### The account on the server
+
+An account that can do nothing but store files is enough, and it is the safer choice for a login that is kept on a phone. On Linux (Proxmox, Debian, Ubuntu):
+
+```bash
+sudo adduser --disabled-password --gecos "" camlink
+sudo mkdir -p /srv/photos && sudo chown camlink /srv/photos
+# the public half of the key that you import in CamLink
+sudo -u camlink mkdir -m 700 /home/camlink/.ssh
+echo 'restrict,command="internal-sftp" ssh-ed25519 AAAA... camlink' | sudo -u camlink tee /home/camlink/.ssh/authorized_keys
+```
+
+`restrict,command="internal-sftp"` allows this key to transfer files and nothing else. In CamLink, enter the server's address, the user `camlink`, the private key and the folder `/srv/photos`.
+
+### Tailscale and other VPNs
+
+Android keeps an app whose connections go through a VPN out of the camera's own Wi-Fi. If your server is only there inside of Tailscale, do **not** leave CamLink out of Tailscale, because then it could not reach the server. Switch on **Pause Tailscale for the camera** on the Sync page instead: CamLink switches Tailscale off while it is in the camera's Wi-Fi and on again afterwards. The rest of the phone is without Tailscale for that time too. With any other VPN, leave CamLink out of it.
 
 ## Photo editor
 
@@ -90,14 +122,14 @@ All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 contai
 | `com.naryzach.camlink.canon` | Canon BLE protocol (`CanonProtocol`, `CanonSession`, `CanonGeo`, `WifiHandoff`) |
 | `com.naryzach.camlink.camera` | What every make has in common: `CameraBrand`, `RemoteCamera` |
 | `com.naryzach.camlink.gopro` | GoPro: Bluetooth (`GoProProtocol`, `GoProSession`), HTTP (`GoProCamera`, `GoProMedia`), preview (`MpegTs`, `GoProPreview`) |
-| `com.naryzach.camlink.link` | Always-on `LinkService`, `LinkBus`, `CameraWifi` (`WifiNetworkSpecifier`), GPS feed |
+| `com.naryzach.camlink.link` | Always-on `LinkService`, `LinkBus`, `CameraWifi` (`WifiNetworkSpecifier`), `VpnPause` (Tailscale), GPS feed |
 | `com.naryzach.camlink.ptp` | Pure-JVM PTP/IP client (`PtpIp`, `PtpIpClient`) with streaming reads |
 | `com.naryzach.camlink.eos` | Shared `CameraWifiHub`, `EosConnector` (SSDP/UPnP), `EosCamera`, `EosFiles`, `LiveController`, `PhotosController` |
 | `com.naryzach.camlink.media` | Pure-Kotlin `.CR3` ISOBMFF full-res JPEG + EXIF/GPS extractor (`Cr3Extractor`) |
 | `com.naryzach.camlink.raw` | Pure-Kotlin RAW decoders: `Cr3File` + `CrxDecoder`, `DngFile` + `LosslessJpeg`, `Vc5Decoder` (GPR), white balance and camera colors |
 | `com.naryzach.camlink.edit` | Photo editor: `EditSettings`, `Planner` (what to draw), `Renderer` (OpenGL ES 3, shaders in `assets/edit/`), `EditSession`, `EditStore` (settings in `files/edits/`), `PhotoSaver` |
-| `com.naryzach.camlink.data` | `CameraPrefs` and `PhotoStore` (MediaStore gallery saving + backup staging catalog) |
-| `com.naryzach.camlink.sync` | `SftpClient` (JSch + TOFU), `SyncPrefs` (Keystore AES-GCM), `SyncController`, `AutoBackupController`, `PhotoSyncWorker` |
+| `com.naryzach.camlink.data` | `CameraPrefs` and `PhotoStore` (MediaStore gallery saving, and what is known about the saved photos) |
+| `com.naryzach.camlink.sync` | The backup. When: `BackupTrigger`, `BackupMemory`. From the camera to the phone: `BackupController`, `BackupRun`, `BackupPlan` (what is new), `BackupQueue`. From the phone to the server: `BackupSender`, `SendRun`, `SftpSession` (JSch). `BackupLedger` remembers what is on the server; `SyncPrefs` keeps the settings (Keystore AES-GCM) |
 | `com.naryzach.camlink.ui` | Compose UI (`HomeTab`, `PhotosTab`, `LiveScreen`, `EditorScreen`, `SyncTab`, `SettingsTab`) |
 
 ## Building & Testing
@@ -120,7 +152,7 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
 
 ## Setup Notes & Troubleshooting
 
-- **VPN / Tailscale:** If you use Tailscale or another always-on VPN, exclude **CamLink** in the VPN's split-tunneling / app-exclusion settings so Android can bind to the camera's no-internet 5 GHz Wi-Fi SoftAP while keeping Tailscale active for the rest of your phone.
+- **"Your VPN does not let CamLink into the camera's own network":** see [Tailscale and other VPNs](#tailscale-and-other-vpns). If you do not use the backup, or your server can be reached without Tailscale, you can also leave CamLink out of Tailscale in its app-based split tunneling.
 - **"The camera is using its Wi-Fi itself":** A camera that sends its photos to image.canon by itself does so right after it is switched on, and starts no Wi-Fi for CamLink until it is done (10 to 40 seconds on an R6 Mark II). CamLink keeps asking for a minute, so just wait.
 - **First Wi-Fi join:** Android shows a system confirmation picker once to approve the camera's SSID + BSSID. Subsequent joins are completely automatic with zero taps.
 - **Connecting without the Bluetooth hand-off:** Open Photos or Live View, then choose **Connect via EOS Utility Wi-Fi…** (or **EOS Utility…** on the "Taking longer than usual?" prompt). On the camera, open *Menu → Wireless → Remote control (EOS Utility) → Add a device to connect to*, enter the SSID and password it shows, tap **Join camera Wi-Fi**, and press OK on the camera. This route is never tried automatically; details saved under **Settings → EOS Utility / manual Wi-Fi** only pre-fill the prompt. A manual camera IP set there is the exception: it is tried first.

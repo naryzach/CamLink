@@ -17,7 +17,7 @@ import androidx.compose.ui.unit.IntSize
 import com.naryzach.camlink.data.SavedPhoto
 import com.naryzach.camlink.raw.Light
 import com.naryzach.camlink.raw.RawException
-import com.naryzach.camlink.sync.SyncController
+import com.naryzach.camlink.sync.BackupSender
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -444,7 +444,7 @@ class EditSession(context: Context, val photo: PhotoFile, before: Job? = null) {
             }
             saving = null
             saved = Saved(result.getOrNull(), share)
-            if (result.isSuccess) SyncController.scheduleAutoSync(app)
+            if (result.isSuccess) BackupSender.kick()
         }
     }
 

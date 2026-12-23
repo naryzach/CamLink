@@ -228,6 +228,22 @@ class GoProSessionTest {
     }
 
     @Test
+    fun `after the backup the camera goes back to sleep, unless it is recording`() = runTest {
+        val camera = FakeGoPro()
+        val session = started(camera)
+        assertNotNull(session.startWifi())
+        session.sleep()
+        assertEquals("its Wi-Fi goes off first", listOf("170100", "05"), camera.received.takeLast(2))
+
+        val recording = FakeGoPro()
+        val other = started(recording)
+        recording.change(GoProStatus.ENCODING, 1)
+        runCurrent()
+        other.sleep()
+        assertTrue(recording.commands(GoProProtocol.CMD_SLEEP).isEmpty())
+    }
+
+    @Test
     fun `the preset groups are the three modes`() {
         assertEquals(listOf(1000, 1001, 1002), GoProMode.entries.map { it.presetGroup })
     }

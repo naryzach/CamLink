@@ -14,9 +14,19 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-data class SyncMeta(
-    val lastSyncEpochSec: Long = 0L,
-    val lastSyncMessage: String = "",
+/** What the backup does by itself. */
+data class BackupOptions(
+    /** New photos are fetched from the camera and sent to the server without being asked for. */
+    val automatic: Boolean = false,
+    /** Photos taken before this (seconds since 1970) are left on the card. 0 = all of them are wanted, less than 0 = not decided yet. */
+    val sinceSec: Long = -1L,
+    val videos: Boolean = false,
+    /** Fetch only while the phone is charging. */
+    val onlyWhileCharging: Boolean = false,
+    /** Photos that were downloaded to this phone or edited on it are sent too. */
+    val phonePhotos: Boolean = false,
+    /** Send only over a network that does not cost anything. */
+    val wifiOnly: Boolean = true,
 )
 
 /**
@@ -35,8 +45,11 @@ object SyncPrefs {
     private val _config = MutableStateFlow(SftpConfig())
     val config: StateFlow<SftpConfig> = _config.asStateFlow()
 
-    private val _meta = MutableStateFlow(SyncMeta())
-    val meta: StateFlow<SyncMeta> = _meta.asStateFlow()
+    private val _options = MutableStateFlow(BackupOptions())
+    val options: StateFlow<BackupOptions> = _options.asStateFlow()
+
+    private val _memory = MutableStateFlow(BackupMemory())
+    val memory: StateFlow<BackupMemory> = _memory.asStateFlow()
 
     val current: SftpConfig get() = _config.value
 
@@ -45,10 +58,8 @@ object SyncPrefs {
         if (initialized) return
         prefs = context.applicationContext.getSharedPreferences("camlink_sync", Context.MODE_PRIVATE)
         _config.value = readConfig()
-        _meta.value = SyncMeta(
-            lastSyncEpochSec = prefs.getLong("last_sync_sec", 0L),
-            lastSyncMessage = prefs.getString("last_sync_msg", "") ?: "",
-        )
+        _options.value = readOptions()
+        _memory.value = readMemory()
         initialized = true
     }
 
@@ -66,9 +77,6 @@ object SyncPrefs {
             putString("remote_dir", config.remoteDir.trim().ifEmpty { "/photos" })
             putString("host_fp", config.hostFingerprint.trim())
             putString("gallery_url", config.galleryUrl.trim())
-            putBoolean("auto_sync", config.autoSync)
-            putBoolean("wifi_only", config.wifiOnly)
-            putBoolean("auto_backup_shooting", config.autoBackupWhileShooting)
         }.apply()
         _config.value = config
     }
@@ -80,12 +88,46 @@ object SyncPrefs {
     }
 
     @Synchronized
-    fun recordSyncResult(context: Context, message: String) {
-        init(context)
-        val now = System.currentTimeMillis() / 1000L
-        prefs.edit().putLong("last_sync_sec", now).putString("last_sync_msg", message).apply()
-        _meta.value = SyncMeta(now, message)
+    fun setOptions(change: (BackupOptions) -> BackupOptions) {
+        val next = change(_options.value)
+        prefs.edit()
+            .putBoolean("automatic", next.automatic).putLong("since_sec", next.sinceSec).putBoolean("videos", next.videos)
+            .putBoolean("only_charging", next.onlyWhileCharging).putBoolean("auto_sync", next.phonePhotos).putBoolean("wifi_only", next.wifiOnly)
+            .remove("auto_backup_shooting") // replaced by "automatic"
+            .apply()
+        _options.value = next
     }
+
+    @Synchronized
+    fun remember(change: (BackupMemory) -> BackupMemory) {
+        val next = change(_memory.value)
+        if (next == _memory.value) return
+        prefs.edit()
+            .putBoolean("something_new", next.somethingNew).putInt("failures", next.failures).putInt("empty_runs", next.emptyRuns).putLong("not_before", next.notBefore)
+            .putInt("left_out", next.leftOut).putLong("left_out_bytes", next.leftOutBytes).putLong("last_contact", next.lastContact).putLong("last_sync_sec", next.lastSentSec)
+            .apply()
+        _memory.value = next
+    }
+
+    private fun readOptions() = BackupOptions(
+        automatic = prefs.getBoolean("automatic", false),
+        sinceSec = prefs.getLong("since_sec", -1L),
+        videos = prefs.getBoolean("videos", false),
+        onlyWhileCharging = prefs.getBoolean("only_charging", false),
+        phonePhotos = prefs.getBoolean("auto_sync", false),
+        wifiOnly = prefs.getBoolean("wifi_only", true),
+    )
+
+    private fun readMemory() = BackupMemory(
+        somethingNew = prefs.getBoolean("something_new", false),
+        failures = prefs.getInt("failures", 0),
+        emptyRuns = prefs.getInt("empty_runs", 0),
+        notBefore = prefs.getLong("not_before", 0L),
+        leftOut = prefs.getInt("left_out", 0),
+        leftOutBytes = prefs.getLong("left_out_bytes", 0L),
+        lastContact = prefs.getLong("last_contact", 0L),
+        lastSentSec = prefs.getLong("last_sync_sec", 0L),
+    )
 
     private fun readConfig(): SftpConfig = SftpConfig(
         host = prefs.getString("host", "") ?: "",
@@ -99,9 +141,6 @@ object SyncPrefs {
         remoteDir = prefs.getString("remote_dir", "/photos") ?: "/photos",
         hostFingerprint = prefs.getString("host_fp", "") ?: "",
         galleryUrl = prefs.getString("gallery_url", "") ?: "",
-        autoSync = prefs.getBoolean("auto_sync", false),
-        wifiOnly = prefs.getBoolean("wifi_only", true),
-        autoBackupWhileShooting = prefs.getBoolean("auto_backup_shooting", false),
     )
 
     private fun secretKey(): SecretKey {

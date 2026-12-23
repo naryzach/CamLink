@@ -14,6 +14,9 @@ interface RemoteCamera : Closeable {
     val model: String
     val liveViewOn: Boolean
 
+    /** What is left in the camera's battery, as roughly as the camera says it. Null when it does not say. */
+    val batteryPercent: Int?
+
     fun startLiveView(): Boolean
     fun stopLiveView()
 
@@ -27,14 +30,19 @@ interface RemoteCamera : Closeable {
 
     fun listStorages(): List<CameraStorage>
 
-    /** Every photo and video on the card, newest first. */
-    fun listMedia(storageId: Int): List<CameraMediaItem>
+    /** Every photo and video on the card, newest first. Null when the camera would not say, which is not the same as an empty card. */
+    fun readMedia(storageId: Int): List<CameraMediaItem>?
+
+    fun listMedia(storageId: Int): List<CameraMediaItem> = readMedia(storageId).orEmpty()
 
     /** A small JPEG of [item], or null when the camera has none. */
     fun thumbnail(item: CameraMediaItem): ByteArray?
 
-    /** Copies [item] into [output]. True only when all of it arrived. [onProgress] gets (bytes so far, total). */
-    fun download(item: CameraMediaItem, output: OutputStream, onProgress: (Long, Long) -> Unit = { _, _ -> }): Boolean
+    /**
+     * Copies [item] into [output]. True only when all of it arrived. [keepGoing] is asked every few megabytes; the copy ends there when it says no,
+     * and the camera can go on being used. [onProgress] gets (bytes so far, total).
+     */
+    fun download(item: CameraMediaItem, output: OutputStream, keepGoing: () -> Boolean = { true }, onProgress: (Long, Long) -> Unit = { _, _ -> }): Boolean
 
     fun delete(item: CameraMediaItem): Boolean
 }

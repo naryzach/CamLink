@@ -42,6 +42,9 @@
     <!-- a short buzz when GPS reconnects to the camera -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- stay awake while the backup copies photos with the screen off -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- come back after a restart or an app update -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
@@ -52,6 +55,13 @@
     <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+
+    <queries>
+        <!-- to switch Tailscale off and on again around the camera's Wi-Fi, if the user wants that -->
+        <package android:name="com.tailscale.ipn" />
+        <!-- says whether the phone is showing Android Auto in a car, which the backup must not interrupt -->
+        <provider android:authorities="androidx.car.app.connection" />
+    </queries>
 
     <!-- largeHeap: a RAW photo is large, and the editor needs all of it at once -->
     <application

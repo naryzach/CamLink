@@ -7,7 +7,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import java.io.Closeable
 import java.net.Inet4Address
 
@@ -26,6 +28,9 @@ object CameraWifi {
     /** What Canon cameras use as their own address when they host the network. */
     const val DEFAULT_CAMERA_ADDRESS = "192.168.1.1"
 
+    /** Android allows four looks in two minutes, and one takes a few seconds. */
+    private const val LOOK_EVERY_MS = 7_000L
+
     /** Asks Android to look which networks there are, for [seen]. It does so for the app on screen, four times in two minutes. */
     @Suppress("DEPRECATION") // there is no other way
     fun look(context: Context) {
@@ -39,6 +44,32 @@ object CameraWifi {
         }
     } catch (e: SecurityException) {
         false // the location permission is missing
+    }
+
+    /**
+     * Waits until the phone sees the network [ssid], and gives its hardware address; null when it does not show up in [timeoutMs]. Android joins a
+     * network that it has just seen, and that the user has agreed to once, without asking again.
+     */
+    @Suppress("DEPRECATION") // the network's name as text is all that is needed
+    suspend fun find(context: Context, ssid: String, bssid: String?, timeoutMs: Long): String? {
+        val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+        val began = SystemClock.elapsedRealtime()
+        var looked = 0L
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val there = try {
+                wifi.scanResults.firstOrNull { it.SSID == ssid && it.timestamp / 1000 >= began - 1_000 && (bssid.isNullOrBlank() || it.BSSID.equals(bssid, ignoreCase = true)) }
+            } catch (e: SecurityException) {
+                return null // the location permission is missing
+            }
+            if (there != null) return there.BSSID
+            if (now - began > timeoutMs) return null
+            if (looked == 0L || now - looked > LOOK_EVERY_MS) {
+                look(context)
+                looked = now
+            }
+            delay(400)
+        }
     }
 
     /**

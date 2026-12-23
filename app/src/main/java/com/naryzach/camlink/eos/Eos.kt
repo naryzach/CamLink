@@ -166,6 +166,16 @@ object EosValues {
 
     private fun nearest(steps: DoubleArray, x: Double): Double = steps.minBy { abs(ln(it) - ln(x)) }
 
+    /** The camera only knows five steps. */
+    fun batteryPercent(code: Int): Int? = when (code) {
+        0 -> 5
+        5 -> 25
+        1 -> 50
+        4 -> 75
+        2 -> 100
+        else -> null
+    }
+
     fun iso(code: Int): String = if (code == 0) "Auto" else nearest(ISO_STEPS, 100.0 * 2.0.pow((code - 0x48) / 8.0)).roundToInt().toString()
 
     fun aperture(code: Int): String {

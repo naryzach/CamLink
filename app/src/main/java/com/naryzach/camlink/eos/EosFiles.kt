@@ -1,7 +1,9 @@
 package com.naryzach.camlink.eos
 
+import com.naryzach.camlink.camera.CameraClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.time.ZoneId
 
 /** One memory card slot reported by the camera (for example SD1 = 0x10001, SD2 = 0x20001). */
 data class CameraStorage(
@@ -132,9 +134,9 @@ object EosFiles {
      *   +24 u64 fileSize
      *   +32 u32 parentHandle
      *   +40 ASCII null-terminated filename (recordSize - 44 bytes)
-     *   +(recordSize - 4) u32 unixTimestamp
+     *   +(recordSize - 4) u32 time on the camera's clock (see [CameraClock.trueTime])
      */
-    fun parseObjectListEx64(data: ByteArray): List<CameraMediaItem> {
+    fun parseObjectListEx64(data: ByteArray, zone: ZoneId = ZoneId.systemDefault()): List<CameraMediaItem> {
         if (data.size < 4) return emptyList()
         val b = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val count = b.getInt()
@@ -163,7 +165,7 @@ object EosFiles {
                 sizeBytes = fileSize,
                 parentHandle = parentHandle,
                 filename = filename,
-                epochSeconds = epoch,
+                epochSeconds = CameraClock.trueTime(epoch, zone),
             )
             offset += recSize
         }

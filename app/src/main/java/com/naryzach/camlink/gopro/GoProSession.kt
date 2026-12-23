@@ -176,6 +176,14 @@ class GoProSession(
         return ask(GoProProtocol.COMMAND, GoProProtocol.wifi(on = false)).succeeded()
     }
 
+    /** Switches the camera off, unless it is recording: then somebody is using it after all. */
+    suspend fun sleep() {
+        stopWifi()
+        if (_status.value.encoding) return
+        log("sending the camera back to sleep")
+        ask(GoProProtocol.COMMAND, GoProProtocol.sleep())
+    }
+
     private suspend fun readText(characteristic: UUID): String =
         gatt.read(GoProProtocol.WIFI_SERVICE, characteristic)?.let { String(it, Charsets.UTF_8).trimEnd('\u0000') }.orEmpty()
 

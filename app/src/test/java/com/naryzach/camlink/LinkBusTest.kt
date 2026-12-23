@@ -1,5 +1,6 @@
 package com.naryzach.camlink
 
+import com.naryzach.camlink.canon.CameraPower
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.Phase
@@ -17,6 +18,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -28,7 +30,11 @@ class LinkBusTest {
     fun connected() = LinkBus.setPhase(Phase.Connected)
 
     @After
-    fun off() = LinkBus.setPhase(Phase.Off)
+    fun off() {
+        LinkBus.setPhase(Phase.Off)
+        LinkBus.endQuiet()
+        LinkBus.stoppedListening()
+    }
 
     private inline fun <reified T : CameraCommand> TestScope.next() =
         async(start = CoroutineStart.UNDISPATCHED) { LinkBus.commands.filterIsInstance<T>().first() }
@@ -66,6 +72,33 @@ class LinkBusTest {
         screen.cancelAndJoin()
         runCurrent()
         assertTrue(release.isCompleted)
+    }
+
+    @Test
+    fun `a link for the backup stays quiet until somebody else wants the camera`() {
+        LinkBus.wake(quietly = true)
+        assertFalse("somebody is connected to it already", LinkBus.quiet.value)
+        LinkBus.setPhase(Phase.Asleep)
+        LinkBus.wake(quietly = true)
+        assertTrue(LinkBus.quiet.value)
+        LinkBus.setPhase(Phase.Connected)
+        LinkBus.wake(quietly = true)
+        assertTrue("the second step of the same run", LinkBus.quiet.value)
+        LinkBus.wake()
+        assertFalse(LinkBus.quiet.value)
+    }
+
+    @Test
+    fun `knows since when the camera says the same thing`() {
+        LinkBus.heard(CameraPower.On, 1_000)
+        LinkBus.heard(CameraPower.SwitchedOff, 5_000)
+        LinkBus.heard(CameraPower.SwitchedOff, 9_000)
+        val heard = LinkBus.heard.value!!
+        assertEquals(CameraPower.SwitchedOff, heard.power)
+        assertEquals(5_000L, heard.sinceMs)
+        assertEquals(9_000L, heard.atMs)
+        LinkBus.stoppedListening()
+        assertNull(LinkBus.heard.value)
     }
 
     @Test

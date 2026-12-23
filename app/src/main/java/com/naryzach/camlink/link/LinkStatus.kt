@@ -1,6 +1,7 @@
 package com.naryzach.camlink.link
 
 import android.util.Log
+import com.naryzach.camlink.canon.CameraPower
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -53,12 +54,17 @@ data class LinkStatus(
     val sentCount: Int = 0,
     val lastSent: SentFix? = null,
     val log: List<String> = emptyList(),
+    /** What the backup is doing at the moment, for the notification. Empty when it is doing nothing. */
+    val backup: String = "",
 ) {
     val detail: String get() = message.ifEmpty { phase.hint }
 
     /** True while there is a working link to the camera, so a command can reach it. */
     val connected: Boolean get() = phase == Phase.Connected || phase == Phase.WaitingForFix || phase == Phase.Sending
 }
+
+/** What the camera last said about itself while nothing was connected to it. Times are SystemClock.elapsedRealtime(). */
+class Heard(val power: CameraPower, val sinceMs: Long, val atMs: Long)
 
 /** Result of asking the Bluetooth service to wake and join the camera's Wi-Fi network. */
 sealed interface WifiHandoffResult {
@@ -80,6 +86,9 @@ sealed interface CameraCommand {
 
     /** Leave the camera's Wi-Fi network and tell the camera to switch its Wi-Fi off. */
     data object ReleaseWifi : CameraCommand
+
+    /** The backup, for which the camera was woken up, is done with it. */
+    data object Rest : CameraCommand
 
     /** Research only (sent by the debug build's receiver): read everything readable and subscribe to everything that notifies. */
     data object DebugExplore : CameraCommand
@@ -110,7 +119,7 @@ object LinkBus {
         // opening live view or the photos is using the camera: it may be woken, and then the link takes a few seconds to come up
         val wasAsleep = _status.value.phase.resting
         if (wasAsleep) onStatus("Waking the camera…")
-        wake()
+        wake(quietly = _quiet.value)
         if (!_status.value.connected) {
             val phase = _status.value.phase
             if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting || phase.resting) {
@@ -148,9 +157,43 @@ object LinkBus {
     /** Requests to connect even though the camera is asleep. Only the service listens, and only while it waits for the camera. */
     val wakeRequests: SharedFlow<Unit> = _wake.asSharedFlow()
 
-    /** The user needs the camera now: if CamLink is leaving a sleeping camera alone, it connects anyway, which wakes it. */
-    fun wake() {
+    /**
+     * The camera is needed now: if CamLink is leaving a sleeping camera alone, it connects anyway, which wakes it. [quietly] when it is not the user
+     * who needs it (see [quiet]).
+     */
+    fun wake(quietly: Boolean = false) {
+        if (!quietly) _quiet.value = false else if (!_status.value.connected) _quiet.value = true
         _wake.tryEmit(Unit)
+    }
+
+    private val _quiet = MutableStateFlow(false)
+
+    /**
+     * The link is up only because the backup fetches photos by itself. Nobody is watching: no GPS for the camera, no vibration, and no question on the
+     * phone's screen.
+     */
+    val quiet: StateFlow<Boolean> = _quiet.asStateFlow()
+
+    /** Somebody is using the camera after all, or the link has ended. */
+    fun endQuiet() {
+        _quiet.value = false
+    }
+
+    private val _heard = MutableStateFlow<Heard?>(null)
+
+    /** Changes with everything the camera says while nothing is connected to it; null while CamLink is not listening. */
+    val heard: StateFlow<Heard?> = _heard.asStateFlow()
+
+    fun heard(power: CameraPower, nowMs: Long) {
+        _heard.update { before -> Heard(power, if (before?.power == power) before.sinceMs else nowMs, nowMs) }
+    }
+
+    fun stoppedListening() {
+        _heard.value = null
+    }
+
+    fun setBackup(doing: String) {
+        _status.update { it.copy(backup = doing) }
     }
 
     private val _nearby = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
