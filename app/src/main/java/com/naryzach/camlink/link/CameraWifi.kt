@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import kotlinx.coroutines.CompletableDeferred
 import java.io.Closeable
@@ -24,6 +25,21 @@ class CameraNetwork(val network: Network, val host: String, private val manager:
 object CameraWifi {
     /** What Canon cameras use as their own address when they host the network. */
     const val DEFAULT_CAMERA_ADDRESS = "192.168.1.1"
+
+    /** Asks Android to look which networks there are, for [seen]. It does so for the app on screen, four times in two minutes. */
+    @Suppress("DEPRECATION") // there is no other way
+    fun look(context: Context) {
+        runCatching { context.applicationContext.getSystemService(WifiManager::class.java).startScan() }
+    }
+
+    /** Whether the phone has seen the network with this hardware address since [since] (in the phone's time since it was switched on). */
+    fun seen(context: Context, bssid: String, since: Long): Boolean = try {
+        context.applicationContext.getSystemService(WifiManager::class.java).scanResults.any {
+            it.BSSID.equals(bssid, ignoreCase = true) && it.timestamp / 1000 >= since
+        }
+    } catch (e: SecurityException) {
+        false // the location permission is missing
+    }
 
     /**
      * Joins [ssid]. Android shows its own "connect to this network?" box the first time. Tries WPA3 first (the camera advertises WPA3-Personal)

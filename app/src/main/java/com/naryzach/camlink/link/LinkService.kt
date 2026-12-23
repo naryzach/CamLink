@@ -29,6 +29,7 @@ import com.naryzach.camlink.canon.CameraPower
 import com.naryzach.camlink.canon.CameraAdvert
 import com.naryzach.camlink.ble.cameraAdvertisements
 import com.naryzach.camlink.canon.CanonSession
+import com.naryzach.camlink.canon.WifiHandoff
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.gopro.GoProAdvert
@@ -88,6 +89,8 @@ class LinkService : Service() {
     private suspend fun acquireCameraWifi(
         session: CanonSession,
         forceWpa2: Boolean = false,
+        /** Whether whoever asked still waits for it. */
+        wanted: () -> Boolean = { true },
         onStatus: (String) -> Unit = {},
     ): WifiHandoffResult = wifiMutex.withLock {
         cameraNetwork?.let { existing ->
@@ -110,26 +113,23 @@ class LinkService : Service() {
         val tStart = System.currentTimeMillis()
         onStatus("Waking camera Wi-Fi…")
         // plain 01 starts the camera's default (WPA3 on R6 II); 04 09 00 00 00 explicitly asks for security type 9 (WPA2-PSK)
-        var started = session.wifi.start(wpa2 = !useWpa3)
-        if (started is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused && started.subCode == 7) {
-            LinkBus.log("wifi handoff: camera Wi-Fi busy (subCode 7); sending stop + retrying in 3.5 s")
-            onStatus("Resetting camera Wi-Fi…")
-            session.wifi.stop()
-            delay(3_500)
-            started = session.wifi.start(wpa2 = !useWpa3)
-        }
+        val started = startCameraWifi(session, ap.bssid, wpa2 = !useWpa3, wanted, onStatus)
         LinkBus.log("wifi handoff: start (${if (useWpa3) "WPA3" else "WPA2"}) -> $started (${System.currentTimeMillis() - tStart}ms)")
-        if (started != com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
-            val detail = when (started) {
-                is com.naryzach.camlink.canon.WifiHandoff.StartResult.Refused ->
-                    "Camera refused to start Wi-Fi (busy, code ${started.subCode}). Make sure the camera is on the shooting screen."
-                else -> "Camera did not answer the Wi-Fi start request."
+        when (started) {
+            // Start scanning slightly early; if Android's first scan finishes before the AP starts beaconing, retry once
+            WifiHandoff.StartResult.Ready -> delay(minOf(ap.waitMs.toLong(), 2_200L).coerceAtLeast(1_500L))
+            WifiHandoff.StartResult.StillOn -> Unit
+            WifiHandoff.StartResult.NoAnswer -> return WifiHandoffResult.Failed("Camera did not answer the Wi-Fi start request.")
+            is WifiHandoff.StartResult.Refused -> return if (started.subCode == WifiHandoff.BUSY) {
+                WifiHandoffResult.Failed(
+                    "The camera is still using its Wi-Fi itself, for example to send photos to image.canon, or a menu is open on it. Try again in a minute.",
+                    tried = true,
+                )
+            } else {
+                WifiHandoffResult.Failed("Camera refused to start Wi-Fi (code ${started.subCode}). Make sure the camera is on the shooting screen.")
             }
-            return WifiHandoffResult.Failed(detail)
         }
-        // Start scanning slightly early; if Android's first scan finishes before the AP starts beaconing, retry once
-        val preWait = minOf(ap.waitMs.toLong(), 2_200L).coerceAtLeast(1_500L)
-        delay(preWait)
+        if (!wanted()) return noLongerNeeded(null, session.wifi::stop)
         onStatus("Joining ${ap.ssid}…")
         var joinStart = System.currentTimeMillis()
         var joined = CameraWifi.join(
@@ -150,14 +150,37 @@ class LinkService : Service() {
             session.wifi.stop()
             return WifiHandoffResult.Failed("Phone could not join ${ap.ssid}. Make sure CamLink is excluded from any VPN.")
         }
+        if (!wanted()) return noLongerNeeded(joined, session.wifi::stop)
         cameraNetwork = joined
         val bound = joined.bindProcess()
         LinkBus.log("wifi handoff: joined ${ap.ssid}, camera at ${joined.host}, bound=$bound (total ${System.currentTimeMillis() - tStart}ms)")
         return WifiHandoffResult.Joined(joined)
     }
 
+    /** Has the camera switch its network on, or finds it still on from the last time. Waits while the camera uses its Wi-Fi itself. */
+    private suspend fun startCameraWifi(
+        session: CanonSession,
+        bssid: String,
+        wpa2: Boolean,
+        wanted: () -> Boolean = { true },
+        onStatus: (String) -> Unit = {},
+    ): WifiHandoff.StartResult {
+        var busySince = 0L
+        return session.wifi.startWhenFree(wpa2, wanted = wanted, onTheAir = { CameraWifi.seen(this, bssid, busySince) }) { waited ->
+            if (waited == 0L) {
+                busySince = SystemClock.elapsedRealtime()
+                LinkBus.log("wifi handoff: the camera's Wi-Fi is busy; looking for its network and asking again")
+            }
+            if (waited % 10_500 == 0L) CameraWifi.look(this)
+            onStatus(
+                if (waited < 7_000) "The camera's Wi-Fi is busy. Trying again…"
+                else "The camera is using its Wi-Fi itself, for example to send photos to image.canon. Waiting until it is free…",
+            )
+        }
+    }
+
     /** GoPro's hand-off: read the network's name and password, have the camera switch it on, and join. */
-    private suspend fun acquireGoProWifi(session: GoProSession, onStatus: (String) -> Unit): WifiHandoffResult = wifiMutex.withLock {
+    private suspend fun acquireGoProWifi(session: GoProSession, wanted: () -> Boolean, onStatus: (String) -> Unit): WifiHandoffResult = wifiMutex.withLock {
         cameraNetwork?.let { existing ->
             existing.bindProcess()
             return WifiHandoffResult.Joined(existing)
@@ -182,9 +205,20 @@ class LinkService : Service() {
             session.stopWifi()
             return WifiHandoffResult.Failed("Phone could not join ${ap.ssid}. Make sure CamLink is excluded from any VPN.")
         }
+        if (!wanted()) return noLongerNeeded(joined, session::stopWifi)
         cameraNetwork = joined
         log("joined ${ap.ssid}, bound=${joined.bindProcess()} (${System.currentTimeMillis() - started}ms)")
         return WifiHandoffResult.Joined(joined)
+    }
+
+    /**
+     * The end of a hand-off whose screen was closed in the meantime. Nobody would leave the camera's network later, so that happens right away. The
+     * R6 Mark II may leave its network on for a while nevertheless; [startCameraWifi] finds it if the screen is opened again.
+     */
+    private suspend fun noLongerNeeded(joined: CameraNetwork?, switchOff: suspend () -> Any?): WifiHandoffResult {
+        joined?.close()
+        LinkBus.log("wifi handoff: nobody needs it anymore, stop=${switchOff()}")
+        return WifiHandoffResult.Failed("No longer needed.")
     }
 
     private suspend fun releaseCameraWifi(switchOff: (suspend () -> Any?)?) = wifiMutex.withLock {
@@ -679,11 +713,11 @@ class LinkService : Service() {
                             }
                             is CameraCommand.AcquireWifi -> launch {
                                 val res = try {
-                                    acquireCameraWifi(session, onStatus = command.onStatus)
+                                    acquireCameraWifi(session, wanted = command.result::isActive, onStatus = command.onStatus)
                                 } catch (e: Exception) {
                                     WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
                                 }
-                                command.result.complete(res)
+                                if (!command.result.complete(res) && res is WifiHandoffResult.Joined) releaseCameraWifi(session.wifi::stop)
                             }
                             CameraCommand.ReleaseWifi -> Unit // handled for the whole service, with or without a link
                             CameraCommand.DebugExplore -> gatt.explore()
@@ -694,9 +728,9 @@ class LinkService : Service() {
                                         LinkBus.log("debug wifi ap: " + (ap?.let { "ip ${it.ip}, ssid '${it.ssid}', password ${it.password.length} chars" } ?: "no answer"))
                                     }
                                     "start", "startwpa2" -> {
-                                        val result = session.wifi.start(wpa2 = command.action == "startwpa2")
+                                        val result = startCameraWifi(session, session.wifi.lastAccessPoint?.bssid.orEmpty(), wpa2 = command.action == "startwpa2")
                                         LinkBus.log("debug wifi start: $result")
-                                        if (result == com.naryzach.camlink.canon.WifiHandoff.StartResult.Ready) {
+                                        if (result == WifiHandoff.StartResult.Ready) {
                                             // watch the network name and password for a few seconds while the camera's network is up, then switch it off
                                             var last = ""
                                             repeat(24) {
@@ -786,14 +820,14 @@ class LinkService : Service() {
                         }
                         is CameraCommand.AcquireWifi -> launch {
                             val res = try {
-                                acquireGoProWifi(session, command.onStatus)
+                                acquireGoProWifi(session, command.result::isActive, command.onStatus)
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 command.result.complete(WifiHandoffResult.Failed("The Bluetooth link to the camera dropped."))
                                 throw e
                             } catch (e: Exception) {
                                 WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
                             }
-                            command.result.complete(res)
+                            if (!command.result.complete(res) && res is WifiHandoffResult.Joined) releaseCameraWifi(session::stopWifi)
                         }
                         CameraCommand.DebugExplore -> gatt.explore()
                         CameraCommand.ReleaseWifi -> Unit // handled for the whole service, with or without a link

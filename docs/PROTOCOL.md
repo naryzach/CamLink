@@ -79,7 +79,12 @@ Characteristic `00020005` on the R6 Mark II returns `[22, 9]`:
 Commands on `00020002`:
 - `01` (`WIFI_START`): Starts the camera's default 5 GHz SoftAP (`[RSN-PSK+SAE-CCMP-128]` — supports WPA3-SAE and WPA2-PSK, 802.11ac 433 Mbps).
 - `04 09 00 00 00` (`WIFI_START_WPA2`): Explicitly forces security type `9` (WPA2-PSK only).
-- `02` (`WIFI_STOP`): Stops the SoftAP cleanly.
+- `02` (`WIFI_STOP`): Stops the SoftAP cleanly, but only once a PTP/IP connection has been made over it. Before that the camera accepts the write and ignores it: the AP stays on the air for 3 minutes (measured: 186 s).
+
+### When the camera refuses: `[1, 7]` on `00020003`
+The camera answers every start with `[1, 7]` (busy) in two situations (R6 Mark II, 2026-12-23):
+- **It uses its Wi-Fi itself.** With automatic transfer to image.canon it does so when it is switched on: the first 12 seconds a start still works, then it is refused for 10 to 40 seconds. Asking again every few seconds is enough.
+- **Its AP is still on from the last time**, because the hand-off ended before a PTP/IP connection was made (screen closed early, or blocked by a VPN). Asking again is no use until the 3 minutes are over, so CamLink joins the AP as it is. It tells the two situations apart by a Wi-Fi scan after the refusal (`WifiHandoff.startWhenFree`). Checked on the camera up to finding the AP, which takes about 5 s; a second join with a working PTP/IP connection has not been seen yet.
 
 **Pitfall avoided:** Sending `04 09 00 00 00` while requesting `setWpa3Passphrase()` in Android's `WifiNetworkSpecifier` causes Android to never match the AP and time out. Use `01` with `setWpa3Passphrase()` when the phone supports WPA3 (`WifiManager.isWpa3SaeSupported`, which requires `ACCESS_WIFI_STATE`), and `04 09 00 00 00` with `setWpa2Passphrase()` otherwise.
 

@@ -1,6 +1,8 @@
 package com.naryzach.camlink.link
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -9,6 +11,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalTime
 
 /** Where the link to the camera is, in the words the screen and the notification use. */
@@ -60,17 +63,19 @@ data class LinkStatus(
 /** Result of asking the Bluetooth service to wake and join the camera's Wi-Fi network. */
 sealed interface WifiHandoffResult {
     class Joined(val network: CameraNetwork) : WifiHandoffResult
-    class Failed(val reason: String) : WifiHandoffResult
+
+    /** [tried] when it is no use to try again right away: that has been done long enough. */
+    class Failed(val reason: String, val tried: Boolean = false) : WifiHandoffResult
 }
 
 /** Things the screen asks the service to do with the camera. */
 sealed interface CameraCommand {
     data object TakePhoto : CameraCommand
 
-    /** Wake the camera's Wi-Fi over Bluetooth, join it, and return the bound network. */
+    /** Wake the camera's Wi-Fi over Bluetooth, join it, and return the bound network. Nobody needs it anymore when [result] is no longer active. */
     class AcquireWifi(
         val onStatus: (String) -> Unit,
-        val result: kotlinx.coroutines.CompletableDeferred<WifiHandoffResult>,
+        val result: CompletableDeferred<WifiHandoffResult>,
     ) : CameraCommand
 
     /** Leave the camera's Wi-Fi network and tell the camera to switch its Wi-Fi off. */
@@ -110,7 +115,7 @@ object LinkBus {
             val phase = _status.value.phase
             if (phase == Phase.Searching || phase == Phase.Connecting || phase == Phase.Waiting || phase.resting) {
                 onStatus("Waiting for Bluetooth camera link…")
-                val up = kotlinx.coroutines.withTimeoutOrNull(if (wasAsleep) 15_000 else 6_000) {
+                val up = withTimeoutOrNull(if (wasAsleep) 15_000 else 6_000) {
                     _status.first { it.connected }
                 }
                 if (up == null) {
@@ -120,10 +125,18 @@ object LinkBus {
                 return WifiHandoffResult.Failed("Camera is not connected over Bluetooth.")
             }
         }
-        val deferred = kotlinx.coroutines.CompletableDeferred<WifiHandoffResult>()
-        _commands.tryEmit(CameraCommand.AcquireWifi(onStatus, deferred))
-        return kotlinx.coroutines.withTimeoutOrNull(95_000) { deferred.await() }
-            ?: WifiHandoffResult.Failed("Timed out waiting for the camera's Wi-Fi.")
+        val answer = CompletableDeferred<WifiHandoffResult>()
+        var result: WifiHandoffResult? = null
+        try {
+            _commands.tryEmit(CameraCommand.AcquireWifi(onStatus, answer))
+            // the camera may need a minute until its Wi-Fi is free, and joining it takes up to another
+            result = withTimeoutOrNull(150_000) { answer.await() }
+            return result ?: WifiHandoffResult.Failed("Timed out waiting for the camera's Wi-Fi.")
+        } finally {
+            // The screen was closed, or the time is up. The service must not join the network for nobody: the phone would stay in it, cut off from
+            // the internet. If it has joined it at this very moment, it has to leave it again.
+            if (result == null && !answer.completeExceptionally(CancellationException("not needed anymore"))) releaseWifi()
+        }
     }
 
     fun releaseWifi() {

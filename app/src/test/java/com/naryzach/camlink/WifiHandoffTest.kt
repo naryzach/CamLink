@@ -8,6 +8,7 @@ import com.naryzach.camlink.data.Hex
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -139,6 +140,58 @@ class WifiHandoffTest {
     fun `a busy camera refuses with sub code 7`() = runTest {
         val camera = WifiFake(statusAfterStart = listOf(1 to 7))
         assertEquals(WifiHandoff.StartResult.Refused(7), WifiHandoff(camera).start())
+    }
+
+    @Test
+    fun `keeps asking until the camera has finished with its own Wi-Fi`() = runTest {
+        val camera = WifiFake(statusAfterStart = listOf(1 to 7))
+        val told = mutableListOf<Long>()
+        val result = WifiHandoff(camera).startWhenFree { waited ->
+            told += waited
+            if (told.size == 4) camera.statusAfterStart = listOf(1 to 3, 2 to 3)
+        }
+        assertEquals(WifiHandoff.StartResult.Ready, result)
+        assertEquals(List(5) { "01" }, camera.writes)
+        assertEquals(listOf(0L, 3_500L, 7_000L, 10_500L), told)
+    }
+
+    @Test
+    fun `finds the network that is still on from the last time`() = runTest {
+        val camera = WifiFake(statusAfterStart = listOf(1 to 7))
+        val result = WifiHandoff(camera).startWhenFree(onTheAir = { currentTime >= 5_000 })
+        assertEquals(WifiHandoff.StartResult.StillOn, result)
+        assertEquals(5_000L, currentTime)
+        assertEquals(listOf("01", "01"), camera.writes) // and it was never told to switch it off
+    }
+
+    @Test
+    fun `does not look for the network of a camera that starts it`() = runTest {
+        val camera = WifiFake()
+        val result = WifiHandoff(camera).startWhenFree(onTheAir = { error("no need to look") }) { error("not busy") }
+        assertEquals(WifiHandoff.StartResult.Ready, result)
+        assertEquals(listOf("01"), camera.writes)
+    }
+
+    @Test
+    fun `gives up on a camera that stays busy for a minute`() = runTest {
+        val camera = WifiFake(statusAfterStart = listOf(1 to 7))
+        assertEquals(WifiHandoff.StartResult.Refused(7), WifiHandoff(camera).startWhenFree())
+        assertTrue("after $currentTime ms", currentTime in 60_000..65_000)
+    }
+
+    @Test
+    fun `stops asking a busy camera once nobody needs its Wi-Fi`() = runTest {
+        val camera = WifiFake(statusAfterStart = listOf(1 to 7))
+        var told = 0
+        assertEquals(WifiHandoff.StartResult.Refused(7), WifiHandoff(camera).startWhenFree(wanted = { told < 2 }) { told++ })
+        assertEquals(listOf("01", "01"), camera.writes)
+    }
+
+    @Test
+    fun `asks only once when the camera refuses for another reason`() = runTest {
+        val camera = WifiFake(statusAfterStart = listOf(1 to 4))
+        assertEquals(WifiHandoff.StartResult.Refused(4), WifiHandoff(camera).startWhenFree())
+        assertEquals(listOf("01"), camera.writes)
     }
 
     @Test

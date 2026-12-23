@@ -121,6 +121,7 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
 ## Setup Notes & Troubleshooting
 
 - **VPN / Tailscale:** If you use Tailscale or another always-on VPN, exclude **CamLink** in the VPN's split-tunneling / app-exclusion settings so Android can bind to the camera's no-internet 5 GHz Wi-Fi SoftAP while keeping Tailscale active for the rest of your phone.
+- **"The camera is using its Wi-Fi itself":** A camera that sends its photos to image.canon by itself does so right after it is switched on, and starts no Wi-Fi for CamLink until it is done (10 to 40 seconds on an R6 Mark II). CamLink keeps asking for a minute, so just wait.
 - **First Wi-Fi join:** Android shows a system confirmation picker once to approve the camera's SSID + BSSID. Subsequent joins are completely automatic with zero taps.
 - **Connecting without the Bluetooth hand-off:** Open Photos or Live View, then choose **Connect via EOS Utility Wi-Fi…** (or **EOS Utility…** on the "Taking longer than usual?" prompt). On the camera, open *Menu → Wireless → Remote control (EOS Utility) → Add a device to connect to*, enter the SSID and password it shows, tap **Join camera Wi-Fi**, and press OK on the camera. This route is never tried automatically; details saved under **Settings → EOS Utility / manual Wi-Fi** only pre-fill the prompt. A manual camera IP set there is the exception: it is tried first.
 - **Debug ADB helpers (debug builds only):** the receiver requires `android.permission.DUMP`, so `adb shell` can reach it and other apps on the phone cannot.

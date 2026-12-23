@@ -4,6 +4,7 @@ import com.naryzach.camlink.ble.GattTransport
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -35,7 +36,10 @@ class WifiHandoff(private val gatt: GattTransport, private val log: (String) -> 
         /** The camera started its network and says it is ready. */
         data object Ready : StartResult
 
-        /** The camera said no; [subCode] 7 means it is busy with its own Wi-Fi use (for example its image.canon upload). */
+        /** The camera refuses, but only because its network is still on from the last time. It can be joined as it is. */
+        data object StillOn : StartResult
+
+        /** The camera said no; [subCode] 7 ([BUSY]) means its Wi-Fi is busy, see [startWhenFree]. */
         data class Refused(val subCode: Int) : StartResult
 
         /** No answer at all (the camera ignores the command until the reconnect steps have been done). */
@@ -108,10 +112,43 @@ class WifiHandoff(private val gatt: GattTransport, private val log: (String) -> 
         if ((status[0].toInt() and 0xFF) == 2) StartResult.Ready else StartResult.Refused(status[1].toInt() and 0xFF)
     }
 
-    /** Turns the camera's network off again. */
+    /**
+     * Like [start], but does not give up on a camera whose Wi-Fi is busy. On the R6 Mark II that has one of two reasons:
+     * - It uses it itself. When it sends its photos to image.canon by itself, it refuses from about 12 seconds after it is switched on, for 10 to
+     *   40 seconds. So this asks again and again, but for no longer than [patienceMs], and only as long as the network is [wanted].
+     * - Its network is still on from the last time. That happens when no app got through to it then: it ignores [stop] and waits for one for some
+     *   three minutes. [onTheAir] tells whether the phone sees that network.
+     */
+    suspend fun startWhenFree(
+        wpa2: Boolean = false,
+        patienceMs: Long = 60_000,
+        wanted: () -> Boolean = { true },
+        onTheAir: () -> Boolean = { false },
+        onBusy: (waitedMs: Long) -> Unit = {},
+    ): StartResult {
+        var result = start(wpa2)
+        var waited = 0L
+        while (result == StartResult.Refused(BUSY) && waited < patienceMs && wanted()) {
+            onBusy(waited)
+            repeat((ASK_AGAIN_MS / LOOK_MS).toInt()) {
+                if (onTheAir()) return StartResult.StillOn
+                delay(LOOK_MS)
+            }
+            waited += ASK_AGAIN_MS
+            if (wanted()) result = start(wpa2)
+        }
+        return result
+    }
+
+    /** Turns the camera's network off again. The R6 Mark II only does that once an app has got through to it over the network. */
     suspend fun stop(): Boolean = gatt.write(CanonProtocol.WIFI_SERVICE, CanonProtocol.CHR_WIFI_COMMAND, CanonProtocol.WIFI_STOP)
 
     companion object {
+        /** What [StartResult.Refused] says when the camera's Wi-Fi is busy. */
+        const val BUSY = 7
+        private const val ASK_AGAIN_MS = 3_500L
+        private const val LOOK_MS = 500L
+
         private const val TYPE_IP = 0x10
         private const val TYPE_BSSID = 0x02
         private const val TYPE_WAIT = 0x30

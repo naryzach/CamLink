@@ -303,7 +303,7 @@ object CameraWifiHub {
     /** How one try to connect ended, whatever the make. */
     private sealed interface Attempt {
         class Connected(val camera: RemoteCamera) : Attempt
-        class Failed(val reason: String) : Attempt
+        class Failed(val reason: String, val tried: Boolean = false) : Attempt
     }
 
     private fun EosConnector.Result.asAttempt(): Attempt = when (this) {
@@ -360,7 +360,8 @@ object CameraWifiHub {
                     log("try $attempt ($mode) failed: ${result.reason}")
                     releaseNetworkOnly(context)
                     // Don't retry immediately when blocked by VPN/EPERM or paused Bluetooth — surface the actionable message right away
-                    val nonRetryable = result.reason.contains("VPN", ignoreCase = true) ||
+                    val nonRetryable = result.tried ||
+                        result.reason.contains("VPN", ignoreCase = true) ||
                         result.reason.contains("EPERM", ignoreCase = true) ||
                         result.reason.contains("paused", ignoreCase = true) ||
                         result.reason.contains("No camera paired", ignoreCase = true)
@@ -480,7 +481,7 @@ object CameraWifiHub {
             }
             is WifiHandoffResult.Failed -> {
                 log("BLE handoff failed: ${wifi.reason}")
-                Attempt.Failed(wifi.reason)
+                Attempt.Failed(wifi.reason, wifi.tried)
             }
         }
     }
