@@ -6,17 +6,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
 
 /** The one place above everything else in the app, tabs and bottom bar included, for a screen that takes the whole display. */
 private class OverlayHost {
-    var shown by mutableStateOf<(@Composable () -> Unit)?>(null)
+    class Overlay(val layer: Int, val content: @Composable () -> Unit)
+
+    val all = mutableStateListOf<Overlay>()
+
+    /** Only the top one is there at all: what it covers needs no memory and gets no touches. */
+    val shown: Overlay? get() = all.filter { it.layer == all.maxOf { o -> o.layer } }.lastOrNull()
 }
 
 private val LocalOverlayHost = staticCompositionLocalOf<OverlayHost> { error("FullScreenOverlay needs an OverlayRoot above it") }
@@ -29,21 +34,23 @@ fun OverlayRoot(content: @Composable () -> Unit) {
         Box(if (host.shown != null) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
             CompositionLocalProvider(LocalOverlayHost provides host, content = content)
         }
-        host.shown?.invoke()
+        host.shown?.let { key(it) { it.content() } }
     }
 }
 
 /**
  * Shows [content] over the whole app for as long as this call stays in the composition. Used instead of a full-screen Dialog: Android places
  * a dialog window below the status bar however it is asked, which pushed the buttons at its bottom off the screen.
+ *
+ * When there are several, the one with the highest [layer] shows, and the others come back when it is gone.
  */
 @Composable
-fun FullScreenOverlay(content: @Composable () -> Unit) {
+fun FullScreenOverlay(layer: Int = 0, content: @Composable () -> Unit) {
     val host = LocalOverlayHost.current
     val latest by rememberUpdatedState(content)
-    DisposableEffect(host) {
-        val mine: @Composable () -> Unit = { latest() }
-        host.shown = mine
-        onDispose { if (host.shown === mine) host.shown = null }
+    DisposableEffect(host, layer) {
+        val mine = OverlayHost.Overlay(layer) { latest() }
+        host.all += mine
+        onDispose { host.all -= mine }
     }
 }

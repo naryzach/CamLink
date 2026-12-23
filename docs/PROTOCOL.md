@@ -185,6 +185,24 @@ Canon `.CR3` files use ISO BMFF (`ftyp` / `moov` / `mdat`) containers (`Cr3Extra
   - `CMT4` — GPSInfo IFD (Latitude, Longitude, Altitude, UTC timestamp)
 - `Cr3Extractor` merges `CMT1` + `CMT2` + `CMT4` into a single valid little-endian TIFF structure with relocated offsets and injects it as a JPEG `APP1 Exif\0\0` segment right after `FF D8`, so the extracted JPEG preserves full camera EXIF and GPS coordinates in Android's gallery and downstream photo libraries.
 
+### The RAW picture itself
+
+For the photo editor, `Cr3File.kt` and `CrxDecoder.kt` develop the sensor data. The format was worked out by Alexey Danilchenko (LibRaw, `src/decoders/crx.cpp`) and [Laurent Clévy](https://github.com/lclevy/canon_cr3); the result was compared with LibRaw on three files from an R6 Mark II and is the same photosite by photosite.
+
+- The photo is the biggest track whose `CRAW` entry has a `CMP1` box (there is also a small RAW, and a second big one with Dual Pixel RAW).
+- `CMP1`, counted from the box's content, all big-endian: `+4 u16` version (`0x100`, `0x200`), `+8`/`+12 u32` width and height, `+16`/`+20 u32` size of a tile, `+24 u8` bits, `+25 u8` planes (high 4 bits) and where red is in the block of 2×2 (low 4 bits), `+26 u8` encoding and wavelet levels (0 for RAW, 3 for C-RAW), `+28 u32` size of the list of tiles, planes and bands in front of the data.
+- `IAD1` has rectangles as first and last photosite: the photo at `+16`, the covered left edge at `+24`. The average of that edge is the black level; ColorData has one too, for files without the edge.
+- RAW: four planes (red, green, green, blue), each value predicted from its neighbors as in JPEG-LS, the errors in adaptive Rice codes with run lengths. C-RAW: three levels of the 5/3 wavelet, ten quantized bands per plane.
+- White balance as shot: in the `CTMD` track, a record of type 7 to 9 holds a TIFF block with Canon's tag `0x4001` (ColorData). Its length says where the red, green, green and blue multipliers are (positions from ExifTool):
+
+| Cameras | Values | Multipliers at | Black at |
+|---|---|---|---|
+| R, RP, M50, 250D | 1816, 1820, 1824 | `0x47` | `0x149` |
+| 1D X Mark III, R5, R6 | 2024, 3656 | `0x55` | `0x157` |
+| R3 | 3973 | `0x69` | `0x16B` |
+| R6 Mark II, R7, R8, R10, R50 | 3778 | `0x69` | `0x17F` (`0x16B` when the first value is at most `0x40`) |
+| R1, R5 Mark II | 4528, 3447 | `0x69` | `0x17F` |
+
 ---
 
 ## 7. The advertisement: awake, asleep or switched off

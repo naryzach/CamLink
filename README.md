@@ -25,6 +25,8 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
   - Dual memory card support (`SD1` / `SD2`), single-call bulk listing (5,200+ files in ~2.8 s), lazy thumbnails, and ~74 Mbps chunked downloads.
   - Download RAW (`.CR3`) files as **full-resolution JPEG** (extracted directly from the `.CR3` container in ~17 ms with EXIF + GPS preserved), **original RAW (`.CR3`)**, or **JPEG + RAW**.
   - Browse, view full-screen previews (including `.CR3` RAW extraction), and re-download photos straight from your SFTP/NAS folder—plus 1-tap launch into an optional web gallery (such as **Immich**).
+- **Photo Editor for RAW and JPEG**
+  - An **Edit** button in the **Phone** and **NAS** viewers opens a full editor with exposure, curves, color, detail, crop and presets for `.CR3`, `.DNG`, GoPro `.GPR`, JPEG, HEIF, PNG and WebP; see [Photo editor](#photo-editor).
 - **Full-Quality SFTP Auto-Backup**
   - Generic SFTP backup to any SSH server (NAS, Proxmox, Linux, Windows OpenSSH) over Tailscale, home Wi-Fi, or cellular.
   - **Auto-backup while shooting:** Watches live `ObjectAdded` events from the camera, pulls untouched full-quality originals (`.CR3` / `.JPG` / `.HIF` / `.MP4`), uploads over your active internet/VPN network (or queues via WorkManager for Wi-Fi), and cleans up temporary staging copies after verified upload.
@@ -51,6 +53,31 @@ Written against GoPro's documentation for the **HERO9 Black (firmware 1.70 or ne
 - **Asleep or off:** switching a GoPro off with its button is the same as sleep. It can be woken over Bluetooth for about 8 hours after that; later, or after its battery was out, switch it on by hand.
 - **Preview port:** GoPro sends the preview to UDP port 8554. If GoPro Quik is running it may hold that port; close it.
 
+## Photo editor
+
+Open a photo in **Photos → Phone** or **Photos → NAS** and tap **Edit**. A RAW file is developed from the sensor's own data, not from the JPEG inside it, so there is more to bring back in bright and dark places and the white balance can be chosen freely.
+
+| Tool | What it does |
+|---|---|
+| Presets | Ready-made looks, shown on your photo |
+| Light | Auto, exposure, contrast, highlights, shadows, whites, blacks |
+| Curve | Tone curve for all colors, or for red, green and blue |
+| Color | White balance (temperature, tint, a gray picker, auto), vibrance, saturation, black and white |
+| Mixer | Hue, saturation and luminance of eight colors, or their gray in black and white |
+| Grading | A color for shadows, midtones and highlights |
+| Effects | Texture, clarity, dehaze, vignette, grain |
+| Detail | Sharpening, and noise reduction for brightness and color |
+| Crop | Free or fixed shapes, straighten, turn, mirror |
+| Lens | Distortion and dark corners, by hand |
+
+- **The original is never changed.** CamLink remembers the settings for each photo, by its name and size, and you can change them or undo them all later. **Save** puts a new JPEG next to your other photos (`IMG_1234-edit.jpg`), in full size or smaller, with the camera's EXIF and, if you want, the location.
+- Hold the compare button or the photo to see it without edits. Double-tap for 100%. The menu copies edits from one photo to another.
+- **RAW files it can read:** Canon `.CR3` (RAW and C-RAW), `.DNG` that is uncompressed or packed without loss, and GoPro `.GPR`. A `.GPR` has no small picture inside, so until it is edited the app shows an icon for it; the JPG that GoPro saves next to it shows as usual.
+- **It can't read:** `.CR2` and other makers' RAW files, C-RAW from Canon models before 2020 (such as the EOS R, RP, M50 and 250D; their normal RAW works), DNG files packed with loss or with JPEG XL, sensors without a Bayer pattern, and HEIF photos the phone itself has no decoder for. Canon's own `.HIF` photos can be among them, because they use 10-bit 4:2:2 color; the camera can make JPEGs of them (Playback menu, **HEIF→JPEG conversion**).
+- **Not there:** local edits (masks, brushes, healing), lens profiles, layers, HDR. An HDR photo opens as an ordinary one, without what is brighter than white.
+
+How it works: the decoders are written in Kotlin, and the picture is drawn with OpenGL ES 3. The CR3 decoder is based on the work of Alexey Danilchenko (in [LibRaw](https://github.com/LibRaw/LibRaw)) and of [Laurent Clévy](https://github.com/lclevy/canon_cr3), the white balance positions come from [ExifTool](https://exiftool.org), the color matrices are Adobe's as published in LibRaw, and the GPR decoder follows GoPro's [GPR SDK](https://github.com/gopro/gpr). The CR3 decoder was compared with LibRaw on three files from an EOS R6 Mark II: every photosite came out the same.
+
 ## Protocol & Reverse-Engineering Documentation
 
 All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 container, and Android networking findings are documented in **[docs/PROTOCOL.md](docs/PROTOCOL.md)**, with a [section on GoPro](docs/PROTOCOL.md#8-gopro).
@@ -67,9 +94,11 @@ All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 contai
 | `com.naryzach.camlink.ptp` | Pure-JVM PTP/IP client (`PtpIp`, `PtpIpClient`) with streaming reads |
 | `com.naryzach.camlink.eos` | Shared `CameraWifiHub`, `EosConnector` (SSDP/UPnP), `EosCamera`, `EosFiles`, `LiveController`, `PhotosController` |
 | `com.naryzach.camlink.media` | Pure-Kotlin `.CR3` ISOBMFF full-res JPEG + EXIF/GPS extractor (`Cr3Extractor`) |
+| `com.naryzach.camlink.raw` | Pure-Kotlin RAW decoders: `Cr3File` + `CrxDecoder`, `DngFile` + `LosslessJpeg`, `Vc5Decoder` (GPR), white balance and camera colors |
+| `com.naryzach.camlink.edit` | Photo editor: `EditSettings`, `Planner` (what to draw), `Renderer` (OpenGL ES 3, shaders in `assets/edit/`), `EditSession`, `EditStore` (settings in `files/edits/`), `PhotoSaver` |
 | `com.naryzach.camlink.data` | `CameraPrefs` and `PhotoStore` (MediaStore gallery saving + backup staging catalog) |
 | `com.naryzach.camlink.sync` | `SftpClient` (JSch + TOFU), `SyncPrefs` (Keystore AES-GCM), `SyncController`, `AutoBackupController`, `PhotoSyncWorker` |
-| `com.naryzach.camlink.ui` | Compose UI (`HomeTab`, `PhotosTab`, `LiveScreen`, `SyncTab`, `SettingsTab`) |
+| `com.naryzach.camlink.ui` | Compose UI (`HomeTab`, `PhotosTab`, `LiveScreen`, `EditorScreen`, `SyncTab`, `SettingsTab`) |
 
 ## Building & Testing
 

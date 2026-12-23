@@ -105,7 +105,7 @@ fun SwipeViewer(
 
 /** White status and navigation bar icons while a black screen is up; the previous look comes back afterward. */
 @Composable
-private fun LightBarIcons() {
+internal fun LightBarIcons() {
     val view = LocalView.current
     DisposableEffect(view) {
         val activity = generateSequence(view.context) { (it as? ContextWrapper)?.baseContext }.filterIsInstance<Activity>().firstOrNull()

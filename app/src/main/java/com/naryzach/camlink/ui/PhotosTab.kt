@@ -3,7 +3,6 @@ package com.naryzach.camlink.ui
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
-import android.graphics.ImageDecoder
 import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -54,6 +55,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -73,6 +75,10 @@ import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.SavedPhoto
+import com.naryzach.camlink.edit.EditStore
+import com.naryzach.camlink.edit.EditorController
+import com.naryzach.camlink.edit.PhotoFile
+import com.naryzach.camlink.edit.PhotoPicture
 import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.MediaKind
@@ -82,6 +88,7 @@ import com.naryzach.camlink.sync.RemoteFile
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
@@ -549,7 +556,8 @@ private fun CameraViewer(
 
 @Composable
 private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyHint: String) {
-    var viewing by remember { mutableStateOf<String?>(null) }
+    var viewing by rememberSaveable { mutableStateOf<String?>(null) } // turning the phone, or the editor, leaves the photo open
+    val edited by EditStore.edited.collectAsStateWithLifecycle()
     if (photos.isEmpty()) {
         Card(
             Modifier.fillMaxWidth(),
@@ -571,7 +579,8 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
         contentPadding = PaddingValues(bottom = 16.dp),
     ) {
         items(photos, key = { it.id }) { photo ->
-            val bmp by loadBitmapState(photo.thumbPath.ifEmpty { null })
+            val editedAt = edited[photo.editKey]
+            val bmp by rememberTilePicture(photo.thumbPath, photo.editKey, editedAt)
             Box(
                 Modifier
                     .aspectRatio(1f)
@@ -598,6 +607,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                         .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
                         .padding(horizontal = 4.dp, vertical = 1.dp),
                 )
+                if (editedAt != null) EditedMark()
                 if (photo.isBackedUp) {
                     Icon(
                         Icons.Filled.CloudDone,
@@ -623,6 +633,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
 @Composable
 private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> Unit) {
     val context = LocalContext.current
+    val edited by EditStore.edited.collectAsStateWithLifecycle()
     SwipeViewer(
         count = photos.size,
         initialIndex = start,
@@ -630,7 +641,7 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
         title = { photos.getOrNull(it)?.filename.orEmpty() },
         subtitle = { index ->
             photos.getOrNull(index)?.let { photo ->
-                listOf(photo.formatBadge, formatSize(photo.sizeBytes), whenText(photo.takenEpochSec), if (photo.isBackedUp) "Backed up" else "")
+                listOf(photo.formatBadge, formatSize(photo.sizeBytes), whenText(photo.takenEpochSec), if (photo.editKey in edited) "Edited" else "", if (photo.isBackedUp) "Backed up" else "")
                     .filter { it.isNotEmpty() }.joinToString(" · ")
             }.orEmpty()
         },
@@ -642,10 +653,19 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
                 }
             }
         },
+        bottomActions = { index ->
+            photos.getOrNull(index)?.takeIf { PhotoFile.canEdit(it.filename) }?.let { photo ->
+                Button(onClick = { EditorController.open(context, photo.toPhotoFile()) }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Text(if (photo.editKey in edited) "  Change the edits" else if (photo.toPhotoFile().isRaw) "  Edit the RAW photo" else "  Edit", maxLines = 1)
+                }
+            }
+        },
     ) { index, _ ->
         val photo = photos[index]
-        val full by produceState<ImageBitmap?>(initialValue = null, key1 = photo.contentUri) {
-            value = withContext(Dispatchers.IO) { decodePhonePhoto(context, photo) }
+        val editedAt = edited[photo.editKey]
+        val full by produceState<ImageBitmap?>(initialValue = null, photo.contentUri, editedAt) {
+            value = withContext(Dispatchers.IO) { (if (editedAt != null) decodeEdited(photo.editKey) else null) ?: decodePhonePhoto(context, photo) }
         }
         val thumb by loadBitmapState(photo.thumbPath.ifEmpty { null })
         val image = full ?: thumb
@@ -654,7 +674,7 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
         } else {
             Icon(Icons.Filled.Photo, contentDescription = null, tint = Color(0xFFB0B8C5), modifier = Modifier.size(48.dp))
         }
-        if (!photo.mimeType.startsWith("image/")) {
+        if (!photo.mimeType.startsWith("image/") && !PhotoFile.canEdit(photo.filename)) {
             Text(
                 "Use the arrow above to open this ${photo.formatBadge} file",
                 color = Color.White,
@@ -662,6 +682,38 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
                 modifier = Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp)).padding(8.dp),
             )
         }
+    }
+}
+
+private val SavedPhoto.editKey: String get() = EditStore.keyOf(filename, sizeBytes)
+
+private fun SavedPhoto.toPhotoFile() = PhotoFile(filename, sizeBytes, takenEpochSec, uri = Uri.parse(contentUri), picture = thumbPath)
+
+/** What an edited photo looks like now. */
+private fun decodeEdited(key: String): ImageBitmap? = BitmapFactory.decodeFile(EditStore.previewFile(key).path)?.asImageBitmap()
+
+/** In the corner of a tile whose photo was edited. */
+@Composable
+private fun BoxScope.EditedMark() {
+    Icon(
+        Icons.Filled.Tune,
+        contentDescription = "Edited",
+        tint = Color.White,
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(4.dp)
+            .size(18.dp)
+            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+            .padding(2.dp),
+    )
+}
+
+/** The picture for a tile of the grid: the edited photo if it was edited, which can change later, or its thumbnail. */
+@Composable
+private fun rememberTilePicture(thumbPath: String, editKey: String, editedAt: Long?) = produceState<ImageBitmap?>(null, thumbPath, editKey, editedAt) {
+    value = withContext(Dispatchers.IO) {
+        val edited = if (editedAt == null) null else BitmapFactory.decodeFile(EditStore.previewFile(editKey).path, BitmapFactory.Options().apply { inSampleSize = 4 })
+        (edited ?: if (thumbPath.isEmpty()) null else BitmapFactory.decodeFile(thumbPath))?.asImageBitmap()
     }
 }
 
@@ -675,15 +727,10 @@ private fun openInAnotherApp(context: Context, photo: SavedPhoto) {
     }
 }
 
-/** The saved picture itself at about screen size, turned the right way up. Null for videos and RAW files (their thumbnail is shown instead). */
+/** The saved picture itself at about screen size, turned the right way up; the camera's own JPEG for a RAW file. Null for videos (their thumbnail is shown instead). */
 private fun decodePhonePhoto(context: Context, photo: SavedPhoto): ImageBitmap? {
-    if (!photo.mimeType.startsWith("image/") || photo.contentUri.isEmpty()) return null
-    return runCatching {
-        val source = ImageDecoder.createSource(context.contentResolver, Uri.parse(photo.contentUri))
-        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 2400))
-        }.asImageBitmap()
-    }.getOrNull()
+    if (photo.contentUri.isEmpty() || !(photo.mimeType.startsWith("image/") || PhotoFile.canEdit(photo.filename))) return null
+    return PhotoPicture.of(context, photo.toPhotoFile(), 2400)?.asImageBitmap()
 }
 
 @Composable
@@ -691,7 +738,8 @@ private fun ColumnScope.NasPhotosSection() {
     val context = LocalContext.current
     val cfg by SyncPrefs.config.collectAsStateWithLifecycle()
     val ui by NasBrowserController.ui.collectAsStateWithLifecycle()
-    var viewing by remember { mutableStateOf<RemoteFile?>(null) }
+    val edited by EditStore.edited.collectAsStateWithLifecycle()
+    var viewing by rememberSaveable { mutableStateOf<String?>(null) } // the path on the NAS
 
     LaunchedEffect(cfg.host, cfg.remoteDir, cfg.isConfigured) {
         if (cfg.isConfigured && !ui.loadedOnce && !ui.loading) {
@@ -817,14 +865,15 @@ private fun ColumnScope.NasPhotosSection() {
                 contentPadding = PaddingValues(bottom = 16.dp),
             ) {
                 items(ui.files, key = { it.remotePath }) { file ->
-                    val previewPath = ui.previewPaths[file.filename]
-                    val bmp by loadBitmapState(previewPath)
+                    val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
+                    val editedAt = edited[editKey]
+                    val bmp by rememberTilePicture(ui.previewPaths[file.filename].orEmpty(), editKey, editedAt)
                     Box(
                         Modifier
                             .aspectRatio(1f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                            .clickable { viewing = file },
+                            .clickable { viewing = file.remotePath },
                     ) {
                         if (bmp != null) {
                             Image(bitmap = bmp!!, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -871,6 +920,7 @@ private fun ColumnScope.NasPhotosSection() {
                                 .background(Color.Black.copy(alpha = 0.6f), CircleShape)
                                 .padding(2.dp),
                         )
+                        if (editedAt != null) EditedMark()
                     }
                 }
             }
@@ -881,7 +931,7 @@ private fun ColumnScope.NasPhotosSection() {
         val files = ui.files
         NasViewer(
             files = files,
-            start = files.indexOfFirst { it.remotePath == opened.remotePath }.coerceAtLeast(0),
+            start = files.indexOfFirst { it.remotePath == opened }.coerceAtLeast(0),
             previewPaths = ui.previewPaths,
             openingFile = ui.openingFile,
             progress = ui.downloadProgress,
@@ -908,6 +958,8 @@ private fun NasViewer(
 ) {
     val context = LocalContext.current
     val errors = remember { mutableStateMapOf<String, String>() }
+    val edited by EditStore.edited.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     SwipeViewer(
         count = files.size,
         initialIndex = start,
@@ -915,7 +967,8 @@ private fun NasViewer(
         title = { files.getOrNull(it)?.filename.orEmpty() },
         subtitle = { index ->
             files.getOrNull(index)?.let { file ->
-                listOf(file.formatBadge, formatSize(file.sizeBytes), whenText(file.mtimeEpochSec)).filter { it.isNotEmpty() }.joinToString(" · ")
+                listOf(file.formatBadge, formatSize(file.sizeBytes), whenText(file.mtimeEpochSec), if (EditStore.keyOf(file.filename, file.sizeBytes) in edited) "Edited" else "")
+                    .filter { it.isNotEmpty() }.joinToString(" · ")
             }.orEmpty()
         },
         onDismiss = onDismiss,
@@ -933,19 +986,35 @@ private fun NasViewer(
                 } else if (notice.isNotEmpty()) {
                     Text(notice, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (file.extLower == "cr3") {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = true) }, enabled = !saving, modifier = Modifier.weight(1f)) {
-                            Text("Save JPEG", maxLines = 1)
-                        }
-                        OutlinedButton(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.weight(1f)) {
-                            Text("Save RAW", maxLines = 1)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val tight = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    if (PhotoFile.canEdit(file.filename)) {
+                        FilledTonalButton(
+                            onClick = {
+                                scope.launch {
+                                    NasBrowserController.fetchOriginal(context, file).onSuccess { local ->
+                                        EditorController.open(context, PhotoFile(file.filename, file.sizeBytes, file.mtimeEpochSec, file = local, picture = previewPaths[file.filename].orEmpty()))
+                                    }.onFailure { NasBrowserController.tell("Could not fetch ${file.filename}: ${it.message}") }
+                                }
+                            },
+                            enabled = !saving, modifier = Modifier.weight(1f), contentPadding = tight,
+                        ) {
+                            Icon(Icons.Filled.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(" Edit", maxLines = 1)
                         }
                     }
-                } else {
-                    Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text(" Save to phone", maxLines = 1)
+                    if (file.extLower == "cr3") {
+                        Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = true) }, enabled = !saving, modifier = Modifier.weight(1f), contentPadding = tight) {
+                            Text("Save JPEG", maxLines = 1)
+                        }
+                        OutlinedButton(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.weight(1f), contentPadding = tight) {
+                            Text("Save RAW", maxLines = 1)
+                        }
+                    } else {
+                        Button(onClick = { NasBrowserController.saveToPhone(context, file, convertRawToJpeg = false) }, enabled = !saving, modifier = Modifier.weight(1.5f), contentPadding = tight) {
+                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(" Save to phone", maxLines = 1)
+                        }
                     }
                 }
             }
@@ -960,7 +1029,10 @@ private fun NasViewer(
             }
         }
         val bmp by loadBitmapState(path)
-        val image = bmp
+        val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
+        val editedAt = edited[editKey]
+        val changed by produceState<ImageBitmap?>(null, editKey, editedAt) { value = if (editedAt == null) null else withContext(Dispatchers.IO) { decodeEdited(editKey) } }
+        val image = changed ?: bmp
         val error = errors[file.remotePath]
         when {
             image != null -> Image(bitmap = image, contentDescription = file.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)

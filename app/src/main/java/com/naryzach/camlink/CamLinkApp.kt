@@ -10,6 +10,7 @@ class CamLinkApp : Application() {
         super.onCreate()
         CameraPrefs.init(this)
         com.naryzach.camlink.data.PhotoStore.init(this)
+        com.naryzach.camlink.edit.EditStore.init(this)
         com.naryzach.camlink.sync.SyncPrefs.init(this)
         com.naryzach.camlink.sync.AutoBackupController.init(this)
         val file = File(filesDir, "camlink.log")

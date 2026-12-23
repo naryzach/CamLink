@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.edit.EditorController
 import com.naryzach.camlink.eos.PhotosController
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
@@ -141,6 +142,9 @@ fun CamLinkRoot() {
                 }
             }
         }
+        // above the viewer it was opened from, which is there again when it closes
+        val editing by EditorController.session.collectAsStateWithLifecycle()
+        editing?.let { session -> FullScreenOverlay(layer = 1) { EditorScreen(session, onClose = EditorController::close) } }
     }
 }
 

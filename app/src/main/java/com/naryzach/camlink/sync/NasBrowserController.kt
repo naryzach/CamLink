@@ -39,6 +39,9 @@ data class NasUiState(
  * (extracting embedded 6000x4000 JPEGs from Canon .CR3 files automatically via [Cr3Extractor]).
  */
 object NasBrowserController {
+    /** How many originals to keep for the editor. */
+    private const val KEPT_ORIGINALS = 3
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _ui = MutableStateFlow(NasUiState())
@@ -145,6 +148,39 @@ object NasBrowserController {
             _ui.update { it.copy(openingFile = null, downloadProgress = 0f) }
         }
     }
+
+    /** Fetches the untouched original of [file] for the photo editor. The last few stay in the cache, so that opening one of them again is quick. */
+    suspend fun fetchOriginal(context: Context, file: RemoteFile): Result<File> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val dir = File(app.cacheDir, "nas_originals").apply { mkdirs() }
+        val local = File(dir, "${file.sizeBytes}_" + file.filename.replace("/", "_").replace("\\", "_"))
+        if (local.isFile && local.length() == file.sizeBytes) {
+            local.setLastModified(System.currentTimeMillis())
+            return@withContext Result.success(local)
+        }
+        val cfg = SyncPrefs.current
+        if (!cfg.isConfigured) return@withContext Result.failure(IllegalStateException("NAS not configured."))
+        if (_ui.value.saving) return@withContext Result.failure(IllegalStateException("Another download is still running."))
+        _ui.update { it.copy(saving = true, downloadProgress = 0f, notice = "") }
+        val part = File(local.path + ".part")
+        try {
+            dir.listFiles().orEmpty().sortedByDescending { it.lastModified() }.drop(KEPT_ORIGINALS - 1).forEach { it.delete() }
+            val dl = SftpClient.downloadFile(cfg, file.remotePath, part, socketFactory = internetFactoryIfCameraBound(app)) { done, total ->
+                val p = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                _ui.update { it.copy(downloadProgress = p) }
+            }
+            when (dl) {
+                is SftpClient.DownloadResult.Failed -> Result.failure(IllegalStateException(dl.reason))
+                is SftpClient.DownloadResult.Ok -> if (part.renameTo(local)) Result.success(local) else Result.failure(IllegalStateException("The phone's storage is full."))
+            }
+        } finally {
+            part.delete()
+            _ui.update { it.copy(saving = false, downloadProgress = 0f) }
+        }
+    }
+
+    /** Says something about the last action, where the outcome of saving is shown. */
+    fun tell(notice: String) = _ui.update { it.copy(notice = notice) }
 
     /** Downloads [file] from the NAS and saves it to the phone's gallery/Downloads (JPEG extracted or original). */
     fun saveToPhone(context: Context, file: RemoteFile, convertRawToJpeg: Boolean) {
