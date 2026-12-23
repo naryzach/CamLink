@@ -132,7 +132,7 @@ internal fun EditSlider(
     val done by rememberUpdatedState(onDone)
     val haptics = LocalHapticFeedback.current
     var width by remember { mutableIntStateOf(1) }
-    var finger by remember { mutableFloatStateOf(0f) } // finer than the steps
+    var finger by remember { mutableFloatStateOf(Float.NaN) } // where a drag has got to, finer than the steps
 
     fun put(place: Float) {
         val near = abs(place - scale.place(home)) < 0.012f // easy to find again
@@ -168,12 +168,16 @@ internal fun EditSlider(
             }
             .draggable(
                 rememberDraggableState { delta ->
+                    // not in onDragStarted: the first movement can come before that, and the slider jumped to its left end for a moment
+                    if (finger.isNaN()) finger = scale.place(now).coerceIn(0f, 1f)
                     finger = (finger + delta / width * speed).coerceIn(0f, 1f)
                     put(finger)
                 },
                 Orientation.Horizontal,
-                onDragStarted = { finger = scale.place(now).coerceIn(0f, 1f) },
-                onDragStopped = { done() },
+                onDragStopped = {
+                    finger = Float.NaN
+                    done()
+                },
             ),
     ) {
         Row(Modifier.padding(start = 16.dp, end = 16.dp, top = 5.dp), verticalAlignment = Alignment.CenterVertically) {

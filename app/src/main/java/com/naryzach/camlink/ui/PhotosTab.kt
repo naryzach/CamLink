@@ -689,8 +689,8 @@ private val SavedPhoto.editKey: String get() = EditStore.keyOf(filename, sizeByt
 
 private fun SavedPhoto.toPhotoFile() = PhotoFile(filename, sizeBytes, takenEpochSec, uri = Uri.parse(contentUri), picture = thumbPath)
 
-/** What an edited photo looks like now. */
-private fun decodeEdited(key: String): ImageBitmap? = BitmapFactory.decodeFile(EditStore.previewFile(key).path)?.asImageBitmap()
+/** What an edited photo looks like now. Null when it was not edited. */
+private fun decodeEdited(key: String): ImageBitmap? = EditStore.previewFile(key).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path)?.asImageBitmap() }
 
 /** In the corner of a tile whose photo was edited. */
 @Composable
