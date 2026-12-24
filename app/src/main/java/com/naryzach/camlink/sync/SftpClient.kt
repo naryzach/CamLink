@@ -1,6 +1,7 @@
 package com.naryzach.camlink.sync
 
 import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.JSchAlgoNegoFailException
 import com.jcraft.jsch.SftpException
 import java.util.Locale
 import javax.net.SocketFactory
@@ -78,7 +79,8 @@ object SftpClient {
         val message = e.message.orEmpty()
         fun has(vararg words: String) = words.any { message.contains(it, ignoreCase = true) }
         return when {
-            e is HostKeyChanged -> message
+            e is HostKeyChanged || e is KeyUnusable -> message
+            e is JSchAlgoNegoFailException -> "The server allows none of the methods that CamLink knows (${e.algorithmName}: ${e.jSchProposal})."
             has("Auth fail", "Auth cancel") -> "Authentication failed. Check the username and the password or SSH key."
             has("invalid privatekey") -> "The SSH key cannot be read. Paste all of it, from its first to its last line."
             e is java.net.UnknownHostException || has("UnknownHostException") -> "Could not find the server. Check its address, and whether the phone is in the right Wi-Fi or VPN."
@@ -94,7 +96,7 @@ object SftpClient {
     /** Whether trying again later can help without the user doing something. */
     fun mayPass(e: Throwable): Boolean {
         val message = e.message.orEmpty()
-        return !(e is HostKeyChanged || message.contains("Auth fail", true) || message.contains("Auth cancel", true) || message.contains("invalid privatekey", true) ||
+        return !(e is HostKeyChanged || e is KeyUnusable || e is JSchAlgoNegoFailException || message.contains("Auth fail", true) || message.contains("Auth cancel", true) || message.contains("invalid privatekey", true) ||
             generateSequence(e) { it.cause }.any { it is SftpException && it.id == ChannelSftp.SSH_FX_PERMISSION_DENIED })
     }
 }

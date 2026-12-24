@@ -23,6 +23,9 @@ class HostKeyChanged(expected: String, got: String) : IOException(
     "SSH host key changed! Expected $expected, got $got. Reset the host key in Sync settings only if you reinstalled the server.",
 )
 
+/** The user's SSH key cannot be used the way it is. */
+class KeyUnusable(message: String) : IOException(message)
+
 /** An upload that was broken off because it was asked to. What has arrived stays on the server for the next time. */
 class UploadStopped : IOException("Stopped.")
 
@@ -206,15 +209,19 @@ class SftpSession private constructor(private val session: Session, private val 
         /** A connection that has gone silent is given up after about three of these. */
         private const val ALIVE_EVERY_MS = 10_000
         private const val MAX_SAME_NAME = 50
+
+        /**
+         * The kinds of keys that a server may show, the one to ask for first in front. Ed25519 is last, although it is as good: CamLink could not always
+         * check those, and a server that it knows by another key must go on showing that one, or it would be taken for a stranger.
+         */
+        private const val HOST_KEYS = "ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,${Ed25519.SSH_NAME}"
         private const val BUFFER = 256 * 1024
 
         /** Connects and logs in. An empty [SftpConfig.hostFingerprint] trusts the key the server shows now; keep [fingerprint] for the next time. */
         fun open(config: SftpConfig, socketFactory: SocketFactory? = null): SftpSession {
+            Ed25519.install()
             val jsch = JSch()
-            if (config.authMode == SftpAuthMode.PrivateKey) {
-                val passphrase = config.keyPassphrase.takeIf { it.isNotEmpty() }?.toByteArray()
-                jsch.addIdentity("camlink-key", config.privateKeyPem.trim().toByteArray(), null, passphrase)
-            }
+            if (config.authMode == SftpAuthMode.PrivateKey) addKey(jsch, config)
             val pin = PinnedKey(config.hostFingerprint.trim())
             val session = jsch.getSession(config.username.trim(), config.host.trim(), config.port)
             session.hostKeyRepository = pin
@@ -231,6 +238,7 @@ class SftpSession private constructor(private val session: Session, private val 
             session.setConfig(
                 Properties().apply {
                     put("StrictHostKeyChecking", "yes")
+                    put("server_host_key", HOST_KEYS)
                     put("PreferredAuthentications", if (config.authMode == SftpAuthMode.PrivateKey) "publickey" else "password,keyboard-interactive")
                 },
             )
@@ -245,6 +253,18 @@ class SftpSession private constructor(private val session: Session, private val 
             } catch (e: Exception) {
                 runCatching { session.disconnect() }
                 throw if (pin.changed) HostKeyChanged(config.hostFingerprint.trim(), pin.seen) else e
+            }
+        }
+
+        /** Without these checks the login would just fail, as if the server did not know the key. */
+        private fun addKey(jsch: JSch, config: SftpConfig) {
+            jsch.addIdentity("camlink-key", config.privateKeyPem.trim().toByteArray(), null, config.keyPassphrase.takeIf { it.isNotEmpty() }?.toByteArray())
+            val key = jsch.identityRepository.identities.firstOrNull() ?: throw KeyUnusable("The SSH key cannot be read.")
+            if (key.isEncrypted) {
+                throw KeyUnusable(if (config.keyPassphrase.isEmpty()) "The SSH key is protected. Enter its passphrase." else "That is not the passphrase of the SSH key.")
+            }
+            if (key.algName == Ed25519.SSH_NAME && !Ed25519.available) {
+                throw KeyUnusable("This phone's Android cannot use Ed25519 keys. Make an ECDSA key instead (ssh-keygen -t ecdsa), or log in with a password.")
             }
         }
 

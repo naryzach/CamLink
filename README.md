@@ -54,7 +54,7 @@ Written against GoPro's documentation for the **HERO9 Black (firmware 1.70 or ne
 
 ## Automatic backup
 
-Meant to take the place of the camera's automatic upload to image.canon. Set up your server on the **Sync** page, tap **Save and test**, and switch on **Back up new photos by itself**. From then on:
+Meant to take the place of the camera's automatic upload to image.canon. Set up your server on the **Sync** page, tap **Save and test**, and switch on **Back up new photos by itself**. Then tap **Get new photos now** once with the camera nearby, and agree when Android asks whether CamLink may connect to the camera's Wi-Fi. From then on:
 
 1. Take photos as usual. Nothing happens while you use the camera or the phone.
 2. Once the camera has been switched off for a minute (or has been asleep for ten) and the phone is locked, CamLink wakes the camera over Bluetooth, joins its Wi-Fi and copies the new photos to the phone. The camera then goes back to its rest.
@@ -63,23 +63,30 @@ Meant to take the place of the camera's automatic upload to image.canon. Set up 
 - **It gives way.** Unlock the phone, take a photo or open Photos or Live View, and it stops and goes on later. It also stops when the camera's or the phone's battery gets low. **Get new photos now** on the Sync page fetches them at once, whatever else is going on.
 - **What is new:** everything from the day on which you switched the backup on. Older photos stay on the card until you tap **Back them up too**; for a full card, copying it to the server with a computer is quicker, and CamLink then only fetches what is missing there.
 - **Nothing on the server is ever replaced or deleted.** Cameras start their numbers again after 9999, so another photo with the same name becomes `IMG_1234_2.CR3`. While a file is being sent its name starts with a dot and ends in `.part`; if the connection breaks, sending goes on where it stopped.
+- **Android's question** comes back when the camera's network gets a new name, which a Canon gives it now and then. CamLink never lets the question pop up by itself: it sends you a notification, and you tap **Get new photos now** and agree once more.
 - **The phone has to be near the camera**, with CamLink switched on and not paused. While it fetches, the phone is not in its usual Wi-Fi.
 - **Videos** are left out unless you switch them on, because of their size.
 - **Mobile data** is only used if you turn off **Send over Wi-Fi only**, or tap **Send now**.
 
 ### The account on the server
 
-An account that can do nothing but store files is enough, and it is the safer choice for a login that is kept on a phone. On Linux (Proxmox, Debian, Ubuntu):
+CamLink needs an account it can log in to with SSH, and a folder that belongs to it. Make one just for this rather than using your own: its login is kept on a phone. On Linux (Proxmox, Debian, Ubuntu), as root:
 
 ```bash
-sudo adduser --disabled-password --gecos "" camlink
-sudo mkdir -p /srv/photos && sudo chown camlink /srv/photos
-# the public half of the key that you import in CamLink
-sudo -u camlink mkdir -m 700 /home/camlink/.ssh
-echo 'restrict,command="internal-sftp" ssh-ed25519 AAAA... camlink' | sudo -u camlink tee /home/camlink/.ssh/authorized_keys
+adduser --gecos "" camlink        # asks for a new password, the one to enter in CamLink
+mkdir -p /srv/photos && chown camlink: /srv/photos
 ```
 
-`restrict,command="internal-sftp"` allows this key to transfer files and nothing else. In CamLink, enter the server's address, the user `camlink`, the private key and the folder `/srv/photos`.
+In CamLink, enter the server's address, port 22, the user `camlink`, the password and the folder `/srv/photos`. On Proxmox, choose a folder on the disk with the most room (`df -h` lists them); `/srv/photos` is on the system disk.
+
+To log in with a key instead, put its public half on the server and import the private one in CamLink:
+
+```bash
+install -d -m 700 -o camlink -g camlink /home/camlink/.ssh
+echo 'restrict,command="internal-sftp" ssh-ed25519 AAAA... camlink' > /home/camlink/.ssh/authorized_keys
+```
+
+`restrict,command="internal-sftp"` lets this key transfer files and nothing else. Ed25519, ECDSA and RSA keys work, with or without a passphrase. Some older phones cannot use Ed25519; CamLink says so, and a key made with `ssh-keygen -t ecdsa` works on all of them.
 
 ### Tailscale and other VPNs
 

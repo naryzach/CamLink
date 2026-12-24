@@ -1,8 +1,11 @@
 package com.naryzach.camlink
 
+import com.jcraft.jsch.JSch
+import com.jcraft.jsch.KeyPair
 import com.naryzach.camlink.sync.BackupLedger
 import com.naryzach.camlink.sync.BackupQueue
 import com.naryzach.camlink.sync.HostKeyChanged
+import com.naryzach.camlink.sync.KeyUnusable
 import com.naryzach.camlink.sync.NasWalk
 import com.naryzach.camlink.sync.SendRun
 import com.naryzach.camlink.sync.SftpAuthMode
@@ -28,6 +31,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.interfaces.ECPublicKey
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Against a real SFTP server that runs inside the test. */
@@ -161,6 +165,26 @@ class SftpSessionTest {
         val refused = assertThrows(Exception::class.java) { SftpSession.open(config().copy(port = port)) }
         assertTrue(SftpClient.explain(refused), SftpClient.explain(refused).contains("refused"))
         assertTrue("worth another try", SftpClient.mayPass(refused))
+    }
+
+    @Test
+    fun `logs in with a key, with and without a passphrase`() {
+        val key = KeyPair.genKeyPair(JSch(), KeyPair.ECDSA, 256)
+        fun file(passphrase: String?) = ByteArrayOutputStream().also { key.writePrivateKey(it, passphrase?.toByteArray()) }.toString()
+        // the last bytes of the public key are the point's y
+        sshd.setPublickeyAuthenticator { user, shown, _ -> user == "ryan" && (shown as? ECPublicKey)?.w?.affineY == java.math.BigInteger(1, key.publicKeyBlob.takeLast(32).toByteArray()) }
+        fun with(pem: String, passphrase: String = "") = config().copy(authMode = SftpAuthMode.PrivateKey, privateKeyPem = pem, keyPassphrase = passphrase)
+
+        assertTrue(SftpSession.open(with(file(null))).use { it.alive })
+        assertTrue(SftpSession.open(with(file("open sesame"), "open sesame")).use { it.alive })
+        for ((passphrase, says) in listOf("" to "Enter its passphrase", "sesame" to "not the passphrase")) {
+            val error = assertThrows(KeyUnusable::class.java) { SftpSession.open(with(file("open sesame"), passphrase)) }
+            assertTrue(SftpClient.explain(error), SftpClient.explain(error).contains(says))
+            assertFalse(SftpClient.mayPass(error))
+        }
+        val stranger = ByteArrayOutputStream().also { KeyPair.genKeyPair(JSch(), KeyPair.ECDSA, 256).writePrivateKey(it) }.toString()
+        val error = assertThrows(Exception::class.java) { SftpSession.open(with(stranger)) }
+        assertTrue(SftpClient.explain(error), SftpClient.explain(error).contains("Authentication failed"))
     }
 
     @Test
