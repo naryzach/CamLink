@@ -548,7 +548,7 @@ private fun CameraViewer(
             }
         },
     ) { index, _ ->
-        val item = items[index]
+        val item = items.getOrNull(index) ?: return@SwipeViewer
         LaunchedEffect(item.handle) { PhotosController.requestThumbnail(context, item) }
         val bmp by loadBitmapState(thumbPaths[item.handle])
         val image = bmp
@@ -669,7 +669,7 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
             }
         },
     ) { index, _ ->
-        val photo = photos[index]
+        val photo = photos.getOrNull(index) ?: return@SwipeViewer
         val editedAt = edited[photo.editKey]
         val full by produceState<ImageBitmap?>(initialValue = null, photo.contentUri, editedAt) {
             value = withContext(Dispatchers.IO) { (if (editedAt != null) decodeEdited(photo.editKey) else null) ?: decodePhonePhoto(context, photo) }
@@ -1033,7 +1033,7 @@ private fun NasViewer(
             }
         },
     ) { index, isCurrent ->
-        val file = files[index]
+        val file = files.getOrNull(index) ?: return@SwipeViewer
         val path = previewPaths[file.remotePath]
         LaunchedEffect(file.remotePath, isCurrent) {
             // the backup leaves only a small picture of what it has sent

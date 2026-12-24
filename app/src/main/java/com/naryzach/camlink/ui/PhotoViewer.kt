@@ -41,7 +41,8 @@ import androidx.core.view.WindowCompat
  * the remaining room, and the actions for the picture on screen underneath. The close button or Back leaves it.
  *
  * [key] must return the same value for the same picture, so the viewer stays on it when the list changes (a new shot arriving, for example).
- * [page] gets `isCurrent` = true only once a swipe has settled on it: load anything expensive only then.
+ * [page] gets `isCurrent` = true only once a swipe has settled on it: load anything expensive only then. When the list empties, it is asked once more for
+ * a picture that is gone, before the viewer closes.
  */
 @Composable
 fun SwipeViewer(
