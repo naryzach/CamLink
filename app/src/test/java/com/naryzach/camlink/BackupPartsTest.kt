@@ -250,6 +250,7 @@ class BackupPartsTest {
         assertEquals(Wait.CameraAway, BackupTrigger.decide(ready.copy(camera = null)))
         assertEquals(Wait.Storage, BackupTrigger.decide(ready.copy(room = false)))
         assertEquals("waking the camera would be for nothing", Wait.Vpn, BackupTrigger.decide(ready.copy(vpnInTheWay = true)))
+        assertEquals("nobody would answer Android's question", Wait.FirstTime, BackupTrigger.decide(ready.copy(wouldAsk = true)))
         assertEquals(Wait.Retry, BackupTrigger.decide(ready.copy(notBefore = ready.now + 1)))
     }
 

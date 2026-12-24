@@ -31,12 +31,15 @@ object BackupTrigger {
         val room: Boolean,
         /** Tailscale keeps the app out of the camera's network, and the user has not allowed it to be paused. */
         val vpnInTheWay: Boolean = false,
+        /** Android would ask the user before it joins the camera's network, as it does the first time. */
+        val wouldAsk: Boolean = false,
     )
 
     /** What it is waiting for, in the words of the screen. */
     enum class Wait(val words: String) {
         NothingNew("There are no new photos on the camera."),
         Vpn("While Tailscale is on, CamLink cannot get into the camera's Wi-Fi. Switch on \"Pause Tailscale for the camera\" on the Sync page."),
+        FirstTime("Tap \"Get new photos now\" once, with the camera nearby, and agree when Android asks to connect to it. From then on CamLink gets new photos by itself."),
         CameraOn("New photos are fetched once the camera is switched off or has been asleep for a while."),
         CameraAway("New photos are fetched when the camera is near the phone again."),
         PhoneInUse("New photos are fetched when you put the phone away."),
@@ -50,6 +53,7 @@ object BackupTrigger {
     fun decide(m: Moment): Wait? = when {
         !m.somethingNew -> Wait.NothingNew
         m.vpnInTheWay -> Wait.Vpn
+        m.wouldAsk -> Wait.FirstTime
         m.linked || m.camera == CameraPower.On -> Wait.CameraOn
         m.camera == null || m.now - m.cameraHeard > HEARD_MS -> Wait.CameraAway
         m.now - m.cameraSince < restNeeded(m) -> Wait.CameraOn

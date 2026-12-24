@@ -70,8 +70,8 @@ class Heard(val power: CameraPower, val sinceMs: Long, val atMs: Long)
 sealed interface WifiHandoffResult {
     class Joined(val network: CameraNetwork) : WifiHandoffResult
 
-    /** [tried] when it is no use to try again right away: that has been done long enough. */
-    class Failed(val reason: String, val tried: Boolean = false) : WifiHandoffResult
+    /** [tried] when it is no use to try again right away: that has been done long enough. [hungUp] when the camera ended the Bluetooth link meanwhile. */
+    class Failed(val reason: String, val tried: Boolean = false, val hungUp: Boolean = false) : WifiHandoffResult
 }
 
 /** Things the screen asks the service to do with the camera. */
@@ -138,8 +138,8 @@ object LinkBus {
         var result: WifiHandoffResult? = null
         try {
             _commands.tryEmit(CameraCommand.AcquireWifi(onStatus, answer))
-            // the camera may need a minute until its Wi-Fi is free, and joining it takes up to another
-            result = withTimeoutOrNull(150_000) { answer.await() }
+            // the camera may need a minute until its Wi-Fi is free, and joining it takes up to another two
+            result = withTimeoutOrNull(200_000) { answer.await() }
             return result ?: WifiHandoffResult.Failed("Timed out waiting for the camera's Wi-Fi.")
         } finally {
             // The screen was closed, or the time is up. The service must not join the network for nobody: the phone would stay in it, cut off from

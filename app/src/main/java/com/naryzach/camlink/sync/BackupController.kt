@@ -13,6 +13,7 @@ import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.canon.CameraPower
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.eos.CameraWifiHub
+import com.naryzach.camlink.gopro.GoProConnector
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.Heard
 import com.naryzach.camlink.link.LinkBus
@@ -236,9 +237,17 @@ object BackupController {
                 notBefore = now + (memory.notBefore - System.currentTimeMillis()).coerceAtMost(LONGEST_PAUSE_MS),
                 room = queueDir.usableSpace > BackupRun.ROOM_TO_KEEP,
                 vpnInTheWay = VpnPause.needsConsent(app),
+                wouldAsk = wouldAsk(),
             ),
         )
         return wait ?: if (showsCarScreen()) BackupTrigger.Wait.PhoneInUse else null
+    }
+
+    /** Android lets the phone into the camera's network without a question only when the user has agreed to it before. */
+    private fun wouldAsk(): Boolean {
+        val settings = CameraPrefs.current
+        val otherWayIn = settings.cameraIp.isNotBlank() || GoProConnector.pretendHost != null
+        return !otherWayIn && settings.camera?.address !in settings.agreedWifi
     }
 
     /** How the automatic backup stands, in words for the screens. Asks the system for a few things, so not on the screen's own thread. */
@@ -396,7 +405,7 @@ object BackupController {
         val failures = SyncPrefs.memory.value.failures
         if (problem == null) {
             BackupAlert.clear(app)
-        } else if (!byHand && failures >= BackupTrigger.TELL_AFTER) {
+        } else if (!byHand && (failures >= BackupTrigger.TELL_AFTER || wouldAsk())) {
             BackupAlert.show(app, "New photos could not be fetched from the camera. $problem")
         }
     }

@@ -32,6 +32,7 @@ import com.naryzach.camlink.ble.cameraAdvertisements
 import com.naryzach.camlink.canon.CanonSession
 import com.naryzach.camlink.canon.WifiHandoff
 import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.data.KnownWifi
 import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.gopro.GoProAdvert
 import com.naryzach.camlink.gopro.GoProSession
@@ -107,6 +108,7 @@ class LinkService : Service() {
         val wifiManager = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
         val phoneWpa3 = runCatching { wifiManager?.isWpa3SaeSupported == true }.getOrDefault(false)
         val useWpa3 = !forceWpa2 && phoneWpa3 && (com.naryzach.camlink.canon.CanonProtocol.WIFI_SECURITY_WPA3 in ap.securityTypes)
+        if (LinkBus.quiet.value && !agreed(ap.ssid, ap.bssid, useWpa3)) return needsUser(ap.ssid)
 
         val tStart = System.currentTimeMillis()
         onStatus("Waking camera Wi-Fi…")
@@ -129,32 +131,19 @@ class LinkService : Service() {
         }
         if (!wanted()) return noLongerNeeded(null, session.wifi::stop)
         VpnPause.awaitGone(this)
-        if (LinkBus.quiet.value && CameraWifi.find(this, ap.ssid, ap.bssid, QUIET_LOOK_MS) == null) return notInSight(ap.ssid, session.wifi::stop)
-        onStatus("Joining ${ap.ssid}…")
-        var joinStart = System.currentTimeMillis()
-        var joined = CameraWifi.join(
-            applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
-            fallbackToWpa2 = false,
-        )
-        if (joined == null && System.currentTimeMillis() - joinStart < 15_000) {
-            LinkBus.log("wifi handoff: AP still booting; retrying join in 2 s")
-            delay(2_000)
-            joinStart = System.currentTimeMillis()
-            joined = CameraWifi.join(
-                applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = { LinkBus.log("wifi handoff: $it") }, bssid = ap.bssid, wpa3First = useWpa3,
-                fallbackToWpa2 = false,
-            )
-        }
-        if (joined == null) {
-            LinkBus.log("wifi handoff: phone could not join '${ap.ssid}'")
+        val seen = lookFor(ap.ssid, ap.bssid, onStatus)
+        if (seen == null && LinkBus.quiet.value) return notInSight(ap.ssid, session.wifi::stop)
+        val result = joinNetwork(ap.ssid, ap.password, ap.bssid, useWpa3, wanted, onStatus)
+        if (result !is WifiHandoffResult.Joined) {
             session.wifi.stop()
-            return WifiHandoffResult.Failed(couldNotJoin(ap.ssid))
+            return result
         }
+        val joined = result.network
         if (!wanted()) return noLongerNeeded(joined, session.wifi::stop)
         cameraNetwork = joined
         val bound = joined.bindProcess()
         LinkBus.log("wifi handoff: joined ${ap.ssid}, camera at ${joined.host}, bound=$bound (total ${System.currentTimeMillis() - tStart}ms)")
-        return WifiHandoffResult.Joined(joined)
+        return result
     }
 
     /** Has the camera switch its network on, or finds it still on from the last time. Waits while the camera uses its Wi-Fi itself. */
@@ -179,6 +168,66 @@ class LinkService : Service() {
         }
     }
 
+    /** Android has to have seen the camera's network before it is asked to join it (see [CameraWifi.find]). Gives its hardware address, null if it was not seen. */
+    private suspend fun lookFor(ssid: String, bssid: String?, onStatus: (String) -> Unit): String? {
+        onStatus("Looking for the camera's Wi-Fi…")
+        val began = SystemClock.elapsedRealtime()
+        return CameraWifi.find(this, ssid, bssid, if (LinkBus.quiet.value) QUIET_LOOK_MS else LOOK_MS, maxAgeMs = SEEN_BEFORE_MS).bssid
+            .also { LinkBus.log("wifi handoff: '$ssid' ${if (it != null) "in sight" else "not in sight"} after ${SystemClock.elapsedRealtime() - began} ms") }
+    }
+
+    /**
+     * Whether Android lets the phone into this network without asking. A question that comes up while nobody has asked for anything would only be in
+     * the way, and stay without an answer.
+     */
+    private fun agreed(ssid: String, bssid: String?, wpa3: Boolean): Boolean =
+        CameraPrefs.current.run { agreedWifi[camera?.address] }?.isThis(ssid, bssid, wpa3) == true
+
+    /** Forgets that the user has agreed: it was to a network that the camera had before, or Android has forgotten it. The backup then waits for them. */
+    private fun needsUser(ssid: String): WifiHandoffResult.Failed {
+        LinkBus.log("wifi handoff: Android would ask about '$ssid', and nobody is there to answer")
+        CameraPrefs.update { it.copy(agreedWifi = it.agreedWifi - it.camera?.address.orEmpty()) }
+        return WifiHandoffResult.Failed(couldNotJoin(ssid), tried = true)
+    }
+
+    /** Joins the network that the camera has switched on, and remembers that Android lets the phone in from now on. */
+    private suspend fun joinNetwork(
+        ssid: String,
+        password: String,
+        bssid: String?,
+        wpa3: Boolean,
+        wanted: () -> Boolean,
+        onStatus: (String) -> Unit,
+    ): WifiHandoffResult {
+        val quiet = LinkBus.quiet.value
+        fun log(line: String) = LinkBus.log("wifi handoff: $line")
+        onStatus(if (quiet) "Joining $ssid…" else "Joining $ssid. If Android asks, agree to it.")
+        var last: Join.Failed? = null
+        val joined = joinPatiently(
+            patienceMs = if (quiet) QUIET_JOIN_MS else JOIN_MS,
+            clock = SystemClock::elapsedRealtime,
+            wanted = wanted,
+            again = { failed ->
+                onStatus(if (failed.missed) "Android has missed your answer. Please agree once more." else "The phone did not get into the camera's Wi-Fi. Trying again…")
+                delay(1_500)
+                val sight = CameraWifi.find(this, ssid, bssid, if (quiet) QUIET_LOOK_MS else LOOK_MS)
+                if (sight.bssid == null) log("'$ssid' is no longer in sight" + if (sight.sure) "" else ", but Android did not let CamLink look")
+                sight.bssid != null || !quiet && !sight.sure // with nobody there to answer a question, it must be certain
+            },
+        ) { left ->
+            CameraWifi.join(applicationContext, ssid, password, timeoutMs = left.toInt(), log = ::log, bssid = bssid, wpa3First = wpa3, fallbackToWpa2 = false)
+                .also { last = it as? Join.Failed }
+        }
+        if (joined != null) {
+            if (!bssid.isNullOrBlank()) CameraPrefs.update { s -> s.copy(agreedWifi = s.agreedWifi + (s.camera?.address.orEmpty() to KnownWifi(ssid, bssid, wpa3))) }
+            return WifiHandoffResult.Joined(joined)
+        }
+        val unanswered = last?.unanswered == true
+        if (quiet && unanswered) return needsUser(ssid)
+        // whoever has said no, or nothing for so long, does not want to be asked again right away
+        return WifiHandoffResult.Failed(couldNotJoin(ssid), tried = unanswered || last?.final == true)
+    }
+
     /** What joining the camera's network takes whatever the make. [join] sets [cameraNetwork] when it has worked. */
     private suspend inline fun intoCameraNetwork(join: () -> WifiHandoffResult): WifiHandoffResult = wifiMutex.withLock {
         cameraNetwork?.let { existing ->
@@ -193,9 +242,14 @@ class LinkService : Service() {
         }
     }
 
-    private fun couldNotJoin(ssid: String): String =
-        if (LinkBus.quiet.value) "The phone did not join the camera's Wi-Fi by itself. Tap \"Get new photos now\" on the Sync page once, and agree when Android asks."
-        else "Phone could not join $ssid. Try again, and agree when Android asks."
+    /** A camera that is switched off goes back to its rest when it thinks that nobody needs it anymore. Then it has to be woken up again. */
+    private fun hungUp() = WifiHandoffResult.Failed("The Bluetooth link to the camera dropped.", hungUp = true)
+
+    private fun couldNotJoin(ssid: String): String = when {
+        !LinkBus.quiet.value -> "Phone could not join $ssid. Try again, and agree when Android asks."
+        CameraPrefs.current.run { camera?.address in agreedWifi } -> "The phone did not get into the camera's Wi-Fi."
+        else -> "Android has to ask you about the camera's Wi-Fi. Tap \"Get new photos now\" on the Sync page once, and agree."
+    }
 
     /** The camera's network does not show up, and joining it blindly would put a question on the screen that nobody is there to answer. */
     private suspend fun notInSight(ssid: String, switchOff: suspend () -> Any?): WifiHandoffResult {
@@ -217,29 +271,27 @@ class LinkService : Service() {
         onStatus("Waking camera Wi-Fi…")
         val ap = session.startWifi() ?: return WifiHandoffResult.Failed("The GoPro did not switch its Wi-Fi on. Close any open menu on the camera and try again.")
         if (!wanted()) return noLongerNeeded(null, session::stopWifi)
-        onStatus("Joining ${ap.ssid}…")
         VpnPause.awaitGone(this)
         // Android remembers that the user has agreed only for a hardware address, and the camera does not tell its own
-        val bssid = CameraWifi.find(this, ap.ssid, null, if (LinkBus.quiet.value) QUIET_LOOK_MS else SHORT_LOOK_MS)
-        if (bssid == null && LinkBus.quiet.value) return notInSight(ap.ssid, session::stopWifi)
+        val bssid = lookFor(ap.ssid, null, onStatus)
+        if (LinkBus.quiet.value) {
+            if (bssid == null) return notInSight(ap.ssid, session::stopWifi)
+            if (!agreed(ap.ssid, bssid, wpa3 = false)) {
+                session.stopWifi()
+                return needsUser(ap.ssid)
+            }
+        }
         val started = System.currentTimeMillis()
-        fun log(line: String) = LinkBus.log("wifi handoff: $line")
-        var joined = CameraWifi.join(applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = ::log, bssid = bssid, wpa3First = false)
-        if (joined == null && System.currentTimeMillis() - started < 15_000) {
-            // Android gave up before the network was on the air
-            log("not there yet; trying once more")
-            delay(2_000)
-            joined = CameraWifi.join(applicationContext, ap.ssid, ap.password, timeoutMs = 45_000, log = ::log, bssid = bssid, wpa3First = false)
-        }
-        if (joined == null) {
-            log("phone could not join '${ap.ssid}'")
+        val result = joinNetwork(ap.ssid, ap.password, bssid, wpa3 = false, wanted, onStatus)
+        if (result !is WifiHandoffResult.Joined) {
             session.stopWifi()
-            return WifiHandoffResult.Failed(couldNotJoin(ap.ssid))
+            return result
         }
+        val joined = result.network
         if (!wanted()) return noLongerNeeded(joined, session::stopWifi)
         cameraNetwork = joined
-        log("joined ${ap.ssid}, bound=${joined.bindProcess()} (${System.currentTimeMillis() - started}ms)")
-        return WifiHandoffResult.Joined(joined)
+        LinkBus.log("wifi handoff: joined ${ap.ssid}, bound=${joined.bindProcess()} (${System.currentTimeMillis() - started}ms)")
+        return result
     }
 
     /**
@@ -756,6 +808,9 @@ class LinkService : Service() {
                             is CameraCommand.AcquireWifi -> launch {
                                 val res = try {
                                     acquireCameraWifi(session, wanted = command.result::isActive, onStatus = command.onStatus)
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    command.result.complete(hungUp())
+                                    throw e
                                 } catch (e: Exception) {
                                     WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
                                 }
@@ -867,7 +922,7 @@ class LinkService : Service() {
                             val res = try {
                                 acquireGoProWifi(session, command.result::isActive, command.onStatus)
                             } catch (e: kotlinx.coroutines.CancellationException) {
-                                command.result.complete(WifiHandoffResult.Failed("The Bluetooth link to the camera dropped."))
+                                command.result.complete(hungUp())
                                 throw e
                             } catch (e: Exception) {
                                 WifiHandoffResult.Failed("Wi-Fi handoff failed: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
@@ -966,9 +1021,16 @@ class LinkService : Service() {
         private const val DIRECT_CONNECT_MS = 6_000L
         private const val WAIT_SLICE_MS = 45_000L
 
-        /** How long to look for the camera's network before joining it: when nobody is there to answer Android's question, and when somebody is. */
+        /** How long to look for the camera's network before joining it. One search takes some 5 seconds, and may have to wait for another one. */
+        private const val LOOK_MS = 12_000L
         private const val QUIET_LOOK_MS = 20_000L
-        private const val SHORT_LOOK_MS = 6_000L
+
+        /** The camera has just said that its network is on, so having seen it a moment ago is good enough. Android itself goes by 30 seconds. */
+        private const val SEEN_BEFORE_MS = 10_000L
+
+        /** How long to try to join the camera's network. An R6 Mark II leaves it on for some three minutes; the user may need a while to agree. */
+        private const val JOIN_MS = 110_000L
+        private const val QUIET_JOIN_MS = 60_000L
         private const val QUIET_WORDS = "CamLink is looking for new photos to back up."
 
         /** A GoPro woken from sleep boots before it answers. */
@@ -988,8 +1050,20 @@ class LinkService : Service() {
         private const val BOND_TIMEOUT_MS = 60_000L
         private const val MAX_BOND_FAILURES = 3
 
+        /**
+         * Android ends an app that starts this kind of service and then does not show its notification, which needs one of these permissions. They
+         * can be missing even with a camera set up: taken away in the phone's settings, or the app's data was moved to a new phone.
+         */
+        private fun allowed(context: Context): Boolean {
+            val any = listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                .any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+            if (!any) LinkBus.setPhase(Phase.NeedsPermission, "Allow Nearby devices in Setup.")
+            return any
+        }
+
         /** Starts (or refreshes) the service. Safe to call from anywhere; failures are logged, not thrown. */
         fun start(context: Context) {
+            if (!allowed(context)) return
             try {
                 ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java))
             } catch (e: Exception) {
@@ -1003,6 +1077,7 @@ class LinkService : Service() {
 
         /** Sends one of the ACTION_ commands (pause, resume, shoot) to the service, starting it if it is not running. */
         fun send(context: Context, action: String) {
+            if (!allowed(context)) return
             try {
                 ContextCompat.startForegroundService(context, Intent(context, LinkService::class.java).setAction(action))
             } catch (e: Exception) {

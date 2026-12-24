@@ -13,6 +13,7 @@ import com.naryzach.camlink.gopro.GoProConnector
 import com.naryzach.camlink.gopro.GoProStatus
 import com.naryzach.camlink.link.CameraNetwork
 import com.naryzach.camlink.link.CameraWifi
+import com.naryzach.camlink.link.Join
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.Phase
 import com.naryzach.camlink.link.WifiHandoffResult
@@ -58,6 +59,9 @@ object CameraWifiHub {
 
     /** How long to wait for the Bluetooth link to a camera that was asleep or switched off. */
     private const val BLUETOOTH_WAIT_MS = 30_000L
+
+    /** How often a camera may hang up on the way before that counts as a try that failed. */
+    private const val MAX_HANG_UPS = 2
 
     data class State(
         val phase: PhaseState = PhaseState.Idle,
@@ -328,7 +332,7 @@ object CameraWifiHub {
     /** How one try to connect ended, whatever the make. */
     private sealed interface Attempt {
         class Connected(val camera: RemoteCamera) : Attempt
-        class Failed(val reason: String, val tried: Boolean = false) : Attempt
+        class Failed(val reason: String, val tried: Boolean = false, val hungUp: Boolean = false) : Attempt
     }
 
     private fun EosConnector.Result.asAttempt(): Attempt = when (this) {
@@ -353,6 +357,7 @@ object CameraWifiHub {
     private suspend fun runLoop(context: Context, mode: ConnectMode) {
         val maxAttempts = if (mode == ConnectMode.Auto) 2 else 1
         var attempt = 0
+        var hangUps = 0
         while (currentCoroutineContext().isActive && consumers.isNotEmpty()) {
             attempt++
             val result = try {
@@ -366,6 +371,7 @@ object CameraWifiHub {
             when (result) {
                 is Attempt.Connected -> {
                     attempt = 0
+                    hangUps = 0
                     runConnected(result.camera)
                     if (!currentCoroutineContext().isActive || consumers.isEmpty()) return
                     releaseNetworkOnly(context)
@@ -374,6 +380,7 @@ object CameraWifiHub {
                 is Attempt.Failed -> {
                     log("try $attempt ($mode) failed: ${result.reason}")
                     releaseNetworkOnly(context)
+                    if (result.hungUp && hangUps++ < MAX_HANG_UPS) attempt-- // the camera has to be woken up again; that was no real try
                     // Don't retry immediately when blocked by VPN/EPERM or paused Bluetooth — surface the actionable message right away
                     val nonRetryable = result.tried ||
                         result.reason.contains("VPN", ignoreCase = true) ||
@@ -422,8 +429,10 @@ object CameraWifiHub {
                     return Attempt.Failed("Enter the camera's EOS Utility Wi-Fi name (SSID) and password first.")
                 }
                 _state.update { it.copy(phase = PhaseState.Connecting, message = "Joining $ssid (approve the Wi-Fi popup)…") }
-                val net = CameraWifi.join(context, ssid, settings.wifiPass, timeoutMs = 45_000, log = ::log)
-                if (net != null) {
+                val bssid = CameraWifi.find(context, ssid, null, timeoutMs = 12_000, maxAgeMs = 10_000).bssid
+                val join = CameraWifi.join(context, ssid, settings.wifiPass, timeoutMs = 45_000, log = ::log, bssid = bssid)
+                if (join is Join.Joined) {
+                    val net = join.network
                     directNetwork = net
                     net.bindProcess()
                     _state.update { it.copy(phase = PhaseState.Connecting, message = "Opening camera session (confirm on camera if asked)…") }
@@ -496,7 +505,7 @@ object CameraWifiHub {
             }
             is WifiHandoffResult.Failed -> {
                 log("BLE handoff failed: ${wifi.reason}")
-                Attempt.Failed(wifi.reason, wifi.tried)
+                Attempt.Failed(wifi.reason, wifi.tried, wifi.hungUp)
             }
         }
     }

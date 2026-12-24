@@ -42,7 +42,7 @@ object WifiProbe {
         }
         // a stable id makes the camera recognize this phone next time; reuse the Bluetooth identity if there is one
         val guid = settings.camera?.idHex?.let { Hex.decode(it) } ?: ByteArray(16) { (it + 1).toByte() }
-        val joined = CameraWifi.join(context, settings.wifiSsid, settings.wifiPass, log = log)
+        val joined = (CameraWifi.join(context, settings.wifiSsid, settings.wifiPass, log = log) as? Join.Joined)?.network
         if (joined == null) {
             log("could not join the camera's network (wrong password? camera not showing its Wi-Fi screen? you declined?)")
             return

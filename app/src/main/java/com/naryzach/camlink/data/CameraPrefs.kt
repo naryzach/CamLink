@@ -55,6 +55,8 @@ data class Settings(
     val downloadMode: String = "jpeg",
     /** Switch Tailscale off while the phone is in the camera's network (see [com.naryzach.camlink.link.VpnPause]). Only the user turns this on. */
     val pauseTailscale: Boolean = false,
+    /** The networks that the user has let the phone into, by the Bluetooth address of the camera. */
+    val agreedWifi: Map<String, KnownWifi> = emptyMap(),
 ) {
     /** Every paired camera, the one in use first. */
     val allCameras: List<SavedCamera> get() = listOfNotNull(camera) + otherCameras
@@ -72,7 +74,9 @@ data class Settings(
     /** Removes the camera at [address]. If it was the one in use, the next saved camera takes over. */
     fun withoutCamera(address: String): Settings {
         val rest = otherCameras.filterNot { it.address == address }
-        return if (camera?.address != address) copy(otherCameras = rest) else copy(camera = rest.firstOrNull(), otherCameras = rest.drop(1))
+        val agreed = agreedWifi - address
+        return if (camera?.address != address) copy(otherCameras = rest, agreedWifi = agreed)
+        else copy(camera = rest.firstOrNull(), otherCameras = rest.drop(1), agreedWifi = agreed)
     }
 
     companion object {
@@ -108,6 +112,30 @@ object SavedCameras {
                 )
             }.getOrNull()
         }
+    }
+}
+
+/**
+ * A camera's network, with everything that Android tells it from others by. It asks the user before it lets an app into a network, and again when one
+ * of these has changed.
+ */
+data class KnownWifi(val ssid: String, val bssid: String, val wpa3: Boolean) {
+    /** A null [bssid] is not known yet. */
+    fun isThis(ssid: String, bssid: String?, wpa3: Boolean): Boolean =
+        this.ssid == ssid && this.wpa3 == wpa3 && (bssid == null || this.bssid.equals(bssid, ignoreCase = true))
+}
+
+object KnownWifis {
+    fun encode(networks: Map<String, KnownWifi>): String = JSONObject().apply {
+        for ((camera, wifi) in networks) put(camera, JSONObject().put("ssid", wifi.ssid).put("bssid", wifi.bssid).put("wpa3", wifi.wpa3))
+    }.toString()
+
+    /** Skips entries it cannot read: Android asks once more, that is all. */
+    fun decode(text: String): Map<String, KnownWifi> {
+        val all = runCatching { JSONObject(text) }.getOrNull() ?: return emptyMap()
+        return all.keys().asSequence().mapNotNull { camera ->
+            runCatching { all.getJSONObject(camera).let { camera to KnownWifi(it.getString("ssid"), it.getString("bssid"), it.getBoolean("wpa3")) } }.getOrNull()
+        }.toMap()
     }
 }
 
@@ -165,6 +193,7 @@ object CameraPrefs {
             initPath = prefs.getBoolean("init_path", true),
             downloadMode = prefs.getString("download_mode", "jpeg") ?: "jpeg",
             pauseTailscale = prefs.getBoolean("pause_tailscale", false),
+            agreedWifi = KnownWifis.decode(prefs.getString("agreed_wifi", "") ?: ""),
         )
     }
 
@@ -183,6 +212,7 @@ object CameraPrefs {
             putBoolean("init_path", s.initPath)
             putString("download_mode", s.downloadMode)
             putBoolean("pause_tailscale", s.pauseTailscale)
+            putString("agreed_wifi", KnownWifis.encode(s.agreedWifi))
             remove("idle_minutes") // from the app's own sleep timer, replaced by listening to the camera
             putString("other_cameras", SavedCameras.encode(s.otherCameras))
             val camera = s.camera
