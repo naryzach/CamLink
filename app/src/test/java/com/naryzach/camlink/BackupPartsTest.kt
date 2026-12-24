@@ -171,8 +171,8 @@ class BackupPartsTest {
 
     private val hour = 3_600_000L
     private val ready = BackupTrigger.Moment(
-        now = 10 * hour, somethingNew = true, camera = CameraPower.SwitchedOff, cameraSince = 10 * hour - 90_000, cameraHeard = 10 * hour - 2_000, linked = false,
-        sleepsWhenOff = false, phoneInUse = false, charging = false, batteryPercent = 80, onlyWhileCharging = false, notBefore = 0, room = true,
+        now = 10 * hour, somethingNew = true, camera = CameraPower.SwitchedOff, cameraSince = 10 * hour - 90_000, cameraHeard = 10 * hour - 2_000,
+        cameraSignal = -60, linked = false, sleepsWhenOff = false, phoneInUse = false, charging = false, batteryPercent = 80, onlyWhileCharging = false, notBefore = 0, room = true,
     )
 
     // --- when to stop, and what happens after that
@@ -248,6 +248,7 @@ class BackupPartsTest {
         assertEquals(Wait.CameraOn, BackupTrigger.decide(ready.copy(linked = true)))
         assertEquals(Wait.CameraAway, BackupTrigger.decide(ready.copy(cameraHeard = ready.now - 5 * 60_000)))
         assertEquals(Wait.CameraAway, BackupTrigger.decide(ready.copy(camera = null)))
+        assertEquals("Bluetooth reaches farther than its Wi-Fi", Wait.CameraAway, BackupTrigger.decide(ready.copy(cameraSignal = -92)))
         assertEquals(Wait.Storage, BackupTrigger.decide(ready.copy(room = false)))
         assertEquals("waking the camera would be for nothing", Wait.Vpn, BackupTrigger.decide(ready.copy(vpnInTheWay = true)))
         assertEquals("nobody would answer Android's question", Wait.FirstTime, BackupTrigger.decide(ready.copy(wouldAsk = true)))

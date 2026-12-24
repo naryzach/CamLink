@@ -84,6 +84,9 @@ object BackupController {
     private var shotMeanwhile = false
     private var lookedAt = 0L
 
+    /** When the camera last said that it is on, as far as that is known here. */
+    private var seenOnAt = 0L
+
     /** When everything on the cards was last known to be backed up. */
     @Volatile
     private var completeAt = -STILL_AWAKE_MS
@@ -195,7 +198,11 @@ object BackupController {
         val now = System.currentTimeMillis()
         val memory = SyncPrefs.memory.value
         when {
-            heard.power == CameraPower.On -> somethingNew("the camera is switched on")
+            // it may have been on for a moment only, and off again by now
+            heard.onAtMs > seenOnAt -> {
+                seenOnAt = heard.onAtMs
+                somethingNew("the camera is switched on")
+            }
             memory.lastContact > 0 && BackupTrigger.mayHaveBeenUsed(now - memory.lastContact, memory.emptyRuns) -> somethingNew("the camera was out of reach")
         }
         if (abs(now - memory.lastContact) > CONTACT_EVERY_MS) noteContact()
@@ -227,6 +234,7 @@ object BackupController {
                 camera = heard?.power,
                 cameraSince = heard?.sinceMs ?: 0,
                 cameraHeard = heard?.atMs ?: 0,
+                cameraSignal = heard?.signal ?: 0,
                 linked = LinkBus.status.value.connected,
                 sleepsWhenOff = CameraPrefs.current.camera?.brand == CameraBrand.GoPro,
                 phoneInUse = phoneInUse(),
@@ -428,7 +436,9 @@ object BackupController {
 
     /** For the way out of the camera's network and back to the server, until [BackupSender] keeps the phone awake itself. */
     private const val AFTERWARDS_MS = 40_000L
-    private const val BACK_TO_REST_MS = 60_000L
+
+    /** An R6 Mark II switches itself off within half a minute after a visit to its Wi-Fi, but 66 seconds after its Wi-Fi was on for nothing. */
+    private const val BACK_TO_REST_MS = 100_000L
 
     /** So long after a look at its cards a camera that was asleep may still be awake, without anybody using it. */
     private const val STILL_AWAKE_MS = 90_000L

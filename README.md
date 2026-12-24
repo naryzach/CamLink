@@ -64,7 +64,8 @@ Meant to take the place of the camera's automatic upload to image.canon. Set up 
 - **What is new:** everything from the day on which you switched the backup on. Older photos stay on the card until you tap **Back them up too**; for a full card, copying it to the server with a computer is quicker, and CamLink then only fetches what is missing there.
 - **Nothing on the server is ever replaced or deleted.** Cameras start their numbers again after 9999, so another photo with the same name becomes `IMG_1234_2.CR3`. While a file is being sent its name starts with a dot and ends in `.part`; if the connection breaks, sending goes on where it stopped.
 - **Android's question** comes back when the camera's network gets a new name, which a Canon gives it now and then. CamLink never lets the question pop up by itself: it sends you a notification, and you tap **Get new photos now** and agree once more.
-- **The phone has to be near the camera**, with CamLink switched on and not paused. While it fetches, the phone is not in its usual Wi-Fi.
+- **The phone has to be near the camera**, about in the same room: the camera's Wi-Fi does not reach far. CamLink tells from the strength of the Bluetooth signal, and waits until the two are close enough. It has to be switched on and not paused. While it fetches, the phone is not in its usual Wi-Fi.
+- **A phone that lies still** with its screen off may hear the camera only every minute or two, so it can take a few minutes until CamLink starts.
 - **Videos** are left out unless you switch them on, because of their size.
 - **Mobile data** is only used if you turn off **Send over Wi-Fi only**, or tap **Send now**.
 

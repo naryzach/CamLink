@@ -125,7 +125,8 @@ class DebugReceiver : BroadcastReceiver() {
                     }
                 }
             }
-            // what a camera says about itself: --es power on|asleep|off, for the next --ei seconds 120, and for the last --ei since 70 seconds already
+            // what a camera says about itself: --es power on|asleep|off, for the next --ei seconds 120, and for the last --ei since 70 seconds already,
+            // with a signal of --ei signal -60 dBm
             "heard" -> {
                 val power = when (intent.getStringExtra("power")) {
                     "on" -> CameraPower.On
@@ -134,12 +135,13 @@ class DebugReceiver : BroadcastReceiver() {
                 }
                 val now = SystemClock.elapsedRealtime()
                 val until = now + intent.getIntExtra("seconds", 120) * 1000L
+                val signal = intent.getIntExtra("signal", -60)
                 val turn = heardTurn.incrementAndGet()
                 LinkBus.stoppedListening()
-                LinkBus.heard(power, now - intent.getIntExtra("since", 0) * 1000L)
+                LinkBus.heard(power, now - intent.getIntExtra("since", 0) * 1000L, signal)
                 thread {
                     while (SystemClock.elapsedRealtime() < until && heardTurn.get() == turn) {
-                        LinkBus.heard(power, SystemClock.elapsedRealtime())
+                        LinkBus.heard(power, SystemClock.elapsedRealtime(), signal)
                         Thread.sleep(2_000)
                     }
                     if (heardTurn.get() == turn) LinkBus.stoppedListening()

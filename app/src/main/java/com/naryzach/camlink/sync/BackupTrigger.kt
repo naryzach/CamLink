@@ -16,6 +16,8 @@ object BackupTrigger {
         val camera: CameraPower?,
         val cameraSince: Long,
         val cameraHeard: Long,
+        /** How strong its Bluetooth signal is, in dBm. */
+        val cameraSignal: Int,
         /** Something is connected to the camera at the moment. */
         val linked: Boolean,
         /** A GoPro that was switched off with its button says it is asleep. */
@@ -55,7 +57,7 @@ object BackupTrigger {
         m.vpnInTheWay -> Wait.Vpn
         m.wouldAsk -> Wait.FirstTime
         m.linked || m.camera == CameraPower.On -> Wait.CameraOn
-        m.camera == null || m.now - m.cameraHeard > HEARD_MS -> Wait.CameraAway
+        m.camera == null || m.now - m.cameraHeard > HEARD_MS || m.cameraSignal < NEAR_DBM -> Wait.CameraAway
         m.now - m.cameraSince < restNeeded(m) -> Wait.CameraOn
         !m.room -> Wait.Storage
         m.now < m.notBefore -> Wait.Retry
@@ -87,6 +89,12 @@ object BackupTrigger {
 
     /** The camera says something every few seconds; after this long without, it is out of reach. */
     const val HEARD_MS = 45_000L
+
+    /**
+     * Bluetooth reaches farther than the camera's Wi-Fi: where a OnePlus 12 heard an R6 Mark II at -98 dBm, it hardly got into its network (-86 to -91).
+     * Closer than this, the Wi-Fi is good enough for getting in at once, and for copying many photos.
+     */
+    const val NEAR_DBM = -88
     const val MIN_BATTERY = 20
     private const val GONE_MS = 30 * 60_000L
     private val PAUSES_MIN = listOf(2, 10, 30, 60, 180, 720)

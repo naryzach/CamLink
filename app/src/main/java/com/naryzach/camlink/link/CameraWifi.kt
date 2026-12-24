@@ -1,6 +1,7 @@
 package com.naryzach.camlink.link
 
 import android.Manifest
+import android.app.AppOpsManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
@@ -11,6 +12,7 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -70,8 +72,22 @@ suspend fun <T> joinPatiently(
     }
 }
 
-/** What came of looking for a network: its hardware address, if the phone sees it. Not [sure]: Android did not let CamLink look, so it may be there. */
-class Sight(val bssid: String?, val sure: Boolean)
+/**
+ * What came of looking for a network: its hardware address and how strong it is (in dBm), if the phone sees it. Not [sure]: Android did not let CamLink
+ * look, so it may be there.
+ */
+class Sight(val bssid: String?, val sure: Boolean, val level: Int? = null) {
+    val isNotThere: Boolean get() = bssid == null && sure
+
+    /** At -86 dBm one try of a OnePlus 12 in five got it into an R6 Mark II's network. At -66 it always got in, within three seconds. */
+    val isWeak: Boolean get() = level != null && level < -80
+
+    override fun toString() = when {
+        bssid != null -> "is in sight ($level dBm)"
+        sure -> "is not in sight"
+        else -> "may be there, but Android did not let CamLink look"
+    }
+}
 
 /** Waits until the phone [isIn] the network for so long that Android would have said so. */
 suspend fun awaitMissed(isIn: () -> Boolean) {
@@ -99,10 +115,15 @@ object CameraWifi {
     fun look(context: Context): Boolean =
         runCatching { context.applicationContext.getSystemService(WifiManager::class.java).startScan() }.getOrDefault(false)
 
-    /** Android tells only an app with the location permission which networks there are, and only while the phone's location is switched on. */
+    /**
+     * Android tells an app which networks there are only while it may know the phone's location: with the permission for it, and with the phone's location
+     * switched on. Allowed "only while using the app", that ends when the phone is restarted, and begins again when the user opens CamLink.
+     */
     private fun mayLook(context: Context): Boolean =
         context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
-            context.getSystemService(LocationManager::class.java)?.isLocationEnabled != false
+            context.getSystemService(LocationManager::class.java)?.isLocationEnabled != false &&
+            context.getSystemService(AppOpsManager::class.java)
+                ?.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_FINE_LOCATION, Process.myUid(), context.packageName) == AppOpsManager.MODE_ALLOWED
 
     /** Whether the phone has seen the network with this hardware address since [since] (in the phone's time since it was switched on). */
     fun seen(context: Context, bssid: String, since: Long): Boolean = try {
@@ -119,7 +140,8 @@ object CameraWifi {
      * This has to come before [join]. Android looks for the network itself then, but its search is broken off when another one is under way (the ones for
      * the phone's position are, a third of the time), and it tries again only 10 to 17 seconds later. A user who agrees in the meantime (some phones list
      * the network nevertheless) is not heard: the phone gets into the network, but CamLink is not told, and Android will ask again the next time. A network
-     * that was seen in the last 30 seconds needs no search, and once the user has agreed to it, Android joins it without a question.
+     * that was seen in the last 30 seconds needs no search. Once the user has agreed, none of this matters: Android goes on looking for the network and
+     * joins it without a question.
      */
     @Suppress("DEPRECATION") // the network's name as text is all that is needed
     suspend fun find(context: Context, ssid: String, bssid: String?, timeoutMs: Long, maxAgeMs: Long = 1_000): Sight {
@@ -135,7 +157,7 @@ object CameraWifi {
             } catch (e: SecurityException) {
                 return Sight(null, sure = false) // the location permission has just been taken away
             }
-            if (there != null) return Sight(there.BSSID, sure = true)
+            if (there != null) return Sight(there.BSSID, sure = true, there.level)
             if (now - began > timeoutMs) return Sight(null, sure)
             if (looked == 0L || now - looked > LOOK_EVERY_MS) {
                 if (look(context)) sure = true

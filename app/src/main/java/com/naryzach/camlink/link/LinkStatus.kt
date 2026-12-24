@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalTime
+import kotlin.math.roundToInt
 
 /** Where the link to the camera is, in the words the screen and the notification use. */
 enum class Phase(val title: String, val hint: String) {
@@ -63,8 +64,11 @@ data class LinkStatus(
     val connected: Boolean get() = phase == Phase.Connected || phase == Phase.WaitingForFix || phase == Phase.Sending
 }
 
-/** What the camera last said about itself while nothing was connected to it. Times are SystemClock.elapsedRealtime(). */
-class Heard(val power: CameraPower, val sinceMs: Long, val atMs: Long)
+/**
+ * What the camera last said about itself while nothing was connected to it. Times are SystemClock.elapsedRealtime(). [onAtMs] is when it last said that it
+ * is on, 0 for never. [signal] is how strong it comes in, in dBm. That goes up and down by ten from one time to the next, so it is an average.
+ */
+class Heard(val power: CameraPower, val sinceMs: Long, val atMs: Long, val onAtMs: Long, val signal: Int)
 
 /** Result of asking the Bluetooth service to wake and join the camera's Wi-Fi network. */
 sealed interface WifiHandoffResult {
@@ -184,8 +188,16 @@ object LinkBus {
     /** Changes with everything the camera says while nothing is connected to it; null while CamLink is not listening. */
     val heard: StateFlow<Heard?> = _heard.asStateFlow()
 
-    fun heard(power: CameraPower, nowMs: Long) {
-        _heard.update { before -> Heard(power, if (before?.power == power) before.sinceMs else nowMs, nowMs) }
+    fun heard(power: CameraPower, nowMs: Long, signal: Int) {
+        _heard.update { before ->
+            Heard(
+                power,
+                sinceMs = if (before?.power == power) before.sinceMs else nowMs,
+                atMs = nowMs,
+                onAtMs = if (power == CameraPower.On) nowMs else before?.onAtMs ?: 0,
+                signal = if (before == null) signal else ((before.signal * 3 + signal) / 4f).roundToInt(),
+            )
+        }
     }
 
     fun stoppedListening() {

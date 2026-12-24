@@ -6,6 +6,7 @@ import com.naryzach.camlink.data.KnownWifis
 import com.naryzach.camlink.data.SavedCamera
 import com.naryzach.camlink.data.Settings
 import com.naryzach.camlink.link.Join
+import com.naryzach.camlink.link.Sight
 import com.naryzach.camlink.link.awaitMissed
 import com.naryzach.camlink.link.joinPatiently
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -113,15 +114,15 @@ class CameraWifiTest {
 
     // --- what the user has agreed to
 
-    private val wifi = KnownWifi("EOSR6m2-872_Canon0A", "aa:bb:cc:dd:ee:ff", wpa3 = true)
+    private val wifi = KnownWifi("EOSR6m2-872_Canon0A", "AA:BB:CC:00:11:22", wpa3 = true)
 
     @Test
     fun `Android asks again when anything about the network has changed`() {
-        assertTrue(wifi.isThis("EOSR6m2-872_Canon0A", "AA:BB:CC:DD:EE:FF", wpa3 = true))
+        assertTrue(wifi.isThis("EOSR6m2-872_Canon0A", "aa:bb:cc:00:11:22", wpa3 = true))
         assertTrue("a GoPro does not say its hardware address", wifi.isThis("EOSR6m2-872_Canon0A", null, wpa3 = true))
-        assertFalse("the camera makes up a new name now and then", wifi.isThis("EOSR6m2-824_Canon0A", "aa:bb:cc:dd:ee:ff", wpa3 = true))
-        assertFalse(wifi.isThis("EOSR6m2-872_Canon0A", "aa:bb:cc:dd:ee:f0", wpa3 = true))
-        assertFalse(wifi.isThis("EOSR6m2-872_Canon0A", "aa:bb:cc:dd:ee:ff", wpa3 = false))
+        assertFalse("the camera makes up a new name now and then", wifi.isThis("EOSR6m2-824_Canon0A", "AA:BB:CC:00:11:22", wpa3 = true))
+        assertFalse(wifi.isThis("EOSR6m2-872_Canon0A", "AA:BB:CC:00:11:23", wpa3 = true))
+        assertFalse(wifi.isThis("EOSR6m2-872_Canon0A", "AA:BB:CC:00:11:22", wpa3 = false))
     }
 
     @Test
@@ -131,6 +132,16 @@ class CameraWifiTest {
         assertEquals(emptyMap<String, KnownWifi>(), KnownWifis.decode(""))
         assertEquals(emptyMap<String, KnownWifi>(), KnownWifis.decode("not what it should be"))
         assertEquals("one that cannot be read", setOf("AA:BB"), KnownWifis.decode("""{"AA:BB":{"ssid":"a","bssid":"b","wpa3":true},"CC:DD":{"ssid":"a"}}""").keys)
+    }
+
+    @Test
+    fun `a network is only given up when the phone could look for it`() {
+        assertFalse(Sight("AA:BB:CC:00:11:22", sure = true).isNotThere)
+        assertTrue(Sight(null, sure = true).isNotThere)
+        assertFalse("Android did not let CamLink look", Sight(null, sure = false).isNotThere)
+        assertTrue("too far away", Sight("AA:BB:CC:00:11:22", sure = true, level = -86).isWeak)
+        assertFalse(Sight("AA:BB:CC:00:11:22", sure = true, level = -66).isWeak)
+        assertFalse(Sight(null, sure = false).isWeak)
     }
 
     @Test

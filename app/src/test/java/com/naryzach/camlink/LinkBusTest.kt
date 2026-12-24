@@ -5,6 +5,7 @@ import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.Phase
 import com.naryzach.camlink.link.WifiHandoffResult
+import com.naryzach.camlink.sync.BackupTrigger
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -90,15 +91,33 @@ class LinkBusTest {
 
     @Test
     fun `knows since when the camera says the same thing`() {
-        LinkBus.heard(CameraPower.On, 1_000)
-        LinkBus.heard(CameraPower.SwitchedOff, 5_000)
-        LinkBus.heard(CameraPower.SwitchedOff, 9_000)
+        LinkBus.heard(CameraPower.On, 1_000, -60)
+        LinkBus.heard(CameraPower.SwitchedOff, 5_000, -60)
+        LinkBus.heard(CameraPower.SwitchedOff, 9_000, -60)
         val heard = LinkBus.heard.value!!
         assertEquals(CameraPower.SwitchedOff, heard.power)
         assertEquals(5_000L, heard.sinceMs)
         assertEquals(9_000L, heard.atMs)
+        assertEquals("it was on before that", 1_000L, heard.onAtMs)
         LinkBus.stoppedListening()
         assertNull(LinkBus.heard.value)
+        LinkBus.heard(CameraPower.SwitchedOff, 12_000, -60)
+        assertEquals("not since CamLink has been listening again", 0L, LinkBus.heard.value!!.onAtMs)
+        LinkBus.stoppedListening()
+    }
+
+    @Test
+    fun `one strong signal does not make a camera that is far away a near one`() {
+        fun hears(vararg signals: Int): Int {
+            LinkBus.stoppedListening()
+            signals.forEachIndexed { i, signal -> LinkBus.heard(CameraPower.SwitchedOff, i * 10_000L, signal) }
+            return LinkBus.heard.value!!.signal
+        }
+        assertEquals(-91, hears(-91))
+        assertTrue(hears(-92, -90, -94, -80) < BackupTrigger.NEAR_DBM)
+        assertTrue("nor a weak one a near one far away", hears(-60, -64, -58, -88) > BackupTrigger.NEAR_DBM)
+        assertTrue("brought next to it", hears(-92, -90, -55, -52) > BackupTrigger.NEAR_DBM)
+        LinkBus.stoppedListening()
     }
 
     @Test

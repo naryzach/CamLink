@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
-import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -108,7 +107,7 @@ class LinkService : Service() {
         val wifiManager = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
         val phoneWpa3 = runCatching { wifiManager?.isWpa3SaeSupported == true }.getOrDefault(false)
         val useWpa3 = !forceWpa2 && phoneWpa3 && (com.naryzach.camlink.canon.CanonProtocol.WIFI_SECURITY_WPA3 in ap.securityTypes)
-        if (LinkBus.quiet.value && !agreed(ap.ssid, ap.bssid, useWpa3)) return needsUser(ap.ssid)
+        if (LinkBus.quiet.value && agreed(ap.ssid, ap.bssid, useWpa3) == null) return needsUser(ap.ssid)
 
         val tStart = System.currentTimeMillis()
         onStatus("Waking camera Wi-Fi…")
@@ -131,9 +130,9 @@ class LinkService : Service() {
         }
         if (!wanted()) return noLongerNeeded(null, session.wifi::stop)
         VpnPause.awaitGone(this)
-        val seen = lookFor(ap.ssid, ap.bssid, onStatus)
-        if (seen == null && LinkBus.quiet.value) return notInSight(ap.ssid, session.wifi::stop)
-        val result = joinNetwork(ap.ssid, ap.password, ap.bssid, useWpa3, wanted, onStatus)
+        val sight = lookFor(ap.ssid, ap.bssid, onStatus)
+        if (LinkBus.quiet.value && (sight.isNotThere || sight.isWeak)) return outOfReach(ap.ssid, sight, session.wifi::stop)
+        val result = joinNetwork(ap.ssid, ap.password, ap.bssid, useWpa3, sight, wanted, onStatus)
         if (result !is WifiHandoffResult.Joined) {
             session.wifi.stop()
             return result
@@ -168,20 +167,20 @@ class LinkService : Service() {
         }
     }
 
-    /** Android has to have seen the camera's network before it is asked to join it (see [CameraWifi.find]). Gives its hardware address, null if it was not seen. */
-    private suspend fun lookFor(ssid: String, bssid: String?, onStatus: (String) -> Unit): String? {
+    /** Android has to have seen the camera's network before it is asked to join it for the first time (see [CameraWifi.find]). */
+    private suspend fun lookFor(ssid: String, bssid: String?, onStatus: (String) -> Unit): Sight {
         onStatus("Looking for the camera's Wi-Fi…")
         val began = SystemClock.elapsedRealtime()
-        return CameraWifi.find(this, ssid, bssid, if (LinkBus.quiet.value) QUIET_LOOK_MS else LOOK_MS, maxAgeMs = SEEN_BEFORE_MS).bssid
-            .also { LinkBus.log("wifi handoff: '$ssid' ${if (it != null) "in sight" else "not in sight"} after ${SystemClock.elapsedRealtime() - began} ms") }
+        return CameraWifi.find(this, ssid, bssid, if (LinkBus.quiet.value) QUIET_LOOK_MS else LOOK_MS, maxAgeMs = SEEN_BEFORE_MS)
+            .also { LinkBus.log("wifi handoff: '$ssid' $it after ${SystemClock.elapsedRealtime() - began} ms") }
     }
 
     /**
-     * Whether Android lets the phone into this network without asking. A question that comes up while nobody has asked for anything would only be in
-     * the way, and stay without an answer.
+     * What is known about this network if Android lets the phone into it without asking. A question that comes up while nobody has asked for anything
+     * would only be in the way, and stay without an answer.
      */
-    private fun agreed(ssid: String, bssid: String?, wpa3: Boolean): Boolean =
-        CameraPrefs.current.run { agreedWifi[camera?.address] }?.isThis(ssid, bssid, wpa3) == true
+    private fun agreed(ssid: String, bssid: String?, wpa3: Boolean): KnownWifi? =
+        CameraPrefs.current.run { agreedWifi[camera?.address] }?.takeIf { it.isThis(ssid, bssid, wpa3) }
 
     /** Forgets that the user has agreed: it was to a network that the camera had before, or Android has forgotten it. The backup then waits for them. */
     private fun needsUser(ssid: String): WifiHandoffResult.Failed {
@@ -196,23 +195,25 @@ class LinkService : Service() {
         password: String,
         bssid: String?,
         wpa3: Boolean,
+        seen: Sight,
         wanted: () -> Boolean,
         onStatus: (String) -> Unit,
     ): WifiHandoffResult {
         val quiet = LinkBus.quiet.value
         fun log(line: String) = LinkBus.log("wifi handoff: $line")
         onStatus(if (quiet) "Joining $ssid…" else "Joining $ssid. If Android asks, agree to it.")
+        var sight = seen
         var last: Join.Failed? = null
         val joined = joinPatiently(
-            patienceMs = if (quiet) QUIET_JOIN_MS else JOIN_MS,
+            patienceMs = JOIN_MS,
             clock = SystemClock::elapsedRealtime,
             wanted = wanted,
             again = { failed ->
                 onStatus(if (failed.missed) "Android has missed your answer. Please agree once more." else "The phone did not get into the camera's Wi-Fi. Trying again…")
                 delay(1_500)
-                val sight = CameraWifi.find(this, ssid, bssid, if (quiet) QUIET_LOOK_MS else LOOK_MS)
-                if (sight.bssid == null) log("'$ssid' is no longer in sight" + if (sight.sure) "" else ", but Android did not let CamLink look")
-                sight.bssid != null || !quiet && !sight.sure // with nobody there to answer a question, it must be certain
+                sight = CameraWifi.find(this, ssid, bssid, if (quiet) QUIET_LOOK_MS else LOOK_MS)
+                if (sight.bssid == null) log("after that '$ssid' $sight")
+                !sight.isNotThere
             },
         ) { left ->
             CameraWifi.join(applicationContext, ssid, password, timeoutMs = left.toInt(), log = ::log, bssid = bssid, wpa3First = wpa3, fallbackToWpa2 = false)
@@ -223,9 +224,10 @@ class LinkService : Service() {
             return WifiHandoffResult.Joined(joined)
         }
         val unanswered = last?.unanswered == true
-        if (quiet && unanswered) return needsUser(ssid)
+        // Android would have said something about a network that is there, unless it was waiting for an answer
+        if (quiet && unanswered && sight.bssid != null) return needsUser(ssid)
         // whoever has said no, or nothing for so long, does not want to be asked again right away
-        return WifiHandoffResult.Failed(couldNotJoin(ssid), tried = unanswered || last?.final == true)
+        return WifiHandoffResult.Failed(if (sight.isWeak) TOO_WEAK else couldNotJoin(ssid), tried = unanswered || last?.final == true)
     }
 
     /** What joining the camera's network takes whatever the make. [join] sets [cameraNetwork] when it has worked. */
@@ -251,16 +253,10 @@ class LinkService : Service() {
         else -> "Android has to ask you about the camera's Wi-Fi. Tap \"Get new photos now\" on the Sync page once, and agree."
     }
 
-    /** The camera's network does not show up, and joining it blindly would put a question on the screen that nobody is there to answer. */
-    private suspend fun notInSight(ssid: String, switchOff: suspend () -> Any?): WifiHandoffResult {
-        LinkBus.log("wifi handoff: '$ssid' is not in sight, stop=${switchOff()}")
-        return WifiHandoffResult.Failed(
-            when {
-                !has(Manifest.permission.ACCESS_FINE_LOCATION) -> "To find the camera's Wi-Fi by itself, CamLink needs the location permission. Allow it in Settings."
-                getSystemService(LocationManager::class.java)?.isLocationEnabled == false -> "To find the camera's Wi-Fi by itself, CamLink needs the phone's location to be switched on."
-                else -> "The phone did not find the camera's Wi-Fi."
-            },
-        )
+    /** Trying anyway would keep the camera awake, and the phone out of its own Wi-Fi, for nothing. */
+    private suspend fun outOfReach(ssid: String, sight: Sight, switchOff: suspend () -> Any?): WifiHandoffResult {
+        LinkBus.log("wifi handoff: '$ssid' $sight, so CamLink leaves it at that, stop=${switchOff()}")
+        return WifiHandoffResult.Failed(if (sight.isWeak) TOO_WEAK else "The phone did not find the camera's Wi-Fi.")
     }
 
     /** GoPro's hand-off: read the network's name and password, have the camera switch it on, and join. */
@@ -273,16 +269,17 @@ class LinkService : Service() {
         if (!wanted()) return noLongerNeeded(null, session::stopWifi)
         VpnPause.awaitGone(this)
         // Android remembers that the user has agreed only for a hardware address, and the camera does not tell its own
-        val bssid = lookFor(ap.ssid, null, onStatus)
+        val sight = lookFor(ap.ssid, null, onStatus)
+        val known = agreed(ap.ssid, sight.bssid, wpa3 = false)
         if (LinkBus.quiet.value) {
-            if (bssid == null) return notInSight(ap.ssid, session::stopWifi)
-            if (!agreed(ap.ssid, bssid, wpa3 = false)) {
+            if (sight.isNotThere || sight.isWeak) return outOfReach(ap.ssid, sight, session::stopWifi)
+            if (known == null) {
                 session.stopWifi()
                 return needsUser(ap.ssid)
             }
         }
         val started = System.currentTimeMillis()
-        val result = joinNetwork(ap.ssid, ap.password, bssid, wpa3 = false, wanted, onStatus)
+        val result = joinNetwork(ap.ssid, ap.password, sight.bssid ?: known?.bssid, wpa3 = false, sight, wanted, onStatus)
         if (result !is WifiHandoffResult.Joined) {
             session.stopWifi()
             return result
@@ -581,17 +578,19 @@ class LinkService : Service() {
         var unreadable = false
         val goPro = camera.brand == CameraBrand.GoPro
         val companyIds = if (goPro) GoProAdvert.COMPANY_IDS else listOf(CameraAdvert.COMPANY_ID)
-        val states = applicationContext.cameraAdvertisements(camera.address, companyIds) { LinkBus.log(it) }.mapNotNull { data ->
+        val states = applicationContext.cameraAdvertisements(camera.address, companyIds) { LinkBus.log(it) }.mapNotNull { advertisement ->
+            val data = advertisement.data
             val power = if (goPro) GoProAdvert.parse(data)?.power else CameraAdvert.parse(data)?.power
             if (power == null) {
                 if (!unreadable) LinkBus.log("heard the camera but could not read its state [${Hex.encode(data)}]")
                 unreadable = true
             } else {
-                LinkBus.heard(power, SystemClock.elapsedRealtime())
+                LinkBus.heard(power, SystemClock.elapsedRealtime(), advertisement.signal)
             }
+            if (!advertisement.current) return@mapNotNull null
             if (power != null && power != said) {
                 said = power
-                LinkBus.log("camera says it is ${power.words} [${Hex.encode(data)}]")
+                LinkBus.log("camera says it is ${power.words} [${Hex.encode(data)}] (${advertisement.signal} dBm)")
                 when (power) {
                     // a GoPro that was switched off with its button is only asleep, and says so
                     CameraPower.AutoPowerOff -> LinkBus.setPhase(Phase.Asleep, if (goPro) "The GoPro is off or asleep. It connects by itself when you turn it on." else "")
@@ -1028,9 +1027,12 @@ class LinkService : Service() {
         /** The camera has just said that its network is on, so having seen it a moment ago is good enough. Android itself goes by 30 seconds. */
         private const val SEEN_BEFORE_MS = 10_000L
 
-        /** How long to try to join the camera's network. An R6 Mark II leaves it on for some three minutes; the user may need a while to agree. */
+        /**
+         * How long to try to join the camera's network. An R6 Mark II leaves it on for some three minutes. The user may need a while to agree, and where
+         * the network is weak the phone gets no address the first times, which Android notices only after 18 seconds each.
+         */
         private const val JOIN_MS = 110_000L
-        private const val QUIET_JOIN_MS = 60_000L
+        private const val TOO_WEAK = "The camera's Wi-Fi is too weak here. Bring the phone and the camera closer together."
         private const val QUIET_WORDS = "CamLink is looking for new photos to back up."
 
         /** A GoPro woken from sleep boots before it answers. */
