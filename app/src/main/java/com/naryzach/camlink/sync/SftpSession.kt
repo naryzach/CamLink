@@ -26,6 +26,9 @@ class HostKeyChanged(expected: String, got: String) : IOException(
 /** The user's SSH key cannot be used the way it is. */
 class KeyUnusable(message: String) : IOException(message)
 
+/** The server does not let this user in. */
+class LoginRefused(message: String, cause: Throwable) : IOException(message, cause)
+
 /** An upload that was broken off because it was asked to. What has arrived stays on the server for the next time. */
 class UploadStopped : IOException("Stopped.")
 
@@ -252,8 +255,27 @@ class SftpSession private constructor(private val session: Session, private val 
                 return SftpSession(session, sftp, pin.seen)
             } catch (e: Exception) {
                 runCatching { session.disconnect() }
-                throw if (pin.changed) HostKeyChanged(config.hostFingerprint.trim(), pin.seen) else e
+                throw if (pin.changed) HostKeyChanged(config.hostFingerprint.trim(), pin.seen) else refusal(config, e) ?: e
             }
+        }
+
+        /** Why the login failed, if it did. The library's message ends with the ways to log in that the server offers: "for methods 'publickey,password'". */
+        private fun refusal(config: SftpConfig, e: Exception): LoginRefused? {
+            val message = e.message.orEmpty()
+            if (!message.startsWith("Auth fail") && !message.startsWith("Auth cancel")) return null
+            val offered = message.substringAfter('\'', "").substringBefore('\'').split(',')
+            val user = config.username.trim()
+            val why = when {
+                config.authMode == SftpAuthMode.PrivateKey ->
+                    if ("publickey" !in offered) "The server takes no SSH keys. Log in with a password instead."
+                    else "The server does not accept this SSH key for the user $user. Its public half has to be in that user's file .ssh/authorized_keys on the server."
+                "password" !in offered && "keyboard-interactive" !in offered -> "The server takes no passwords, only SSH keys. Choose \"SSH key\" and import one."
+                user == "root" -> "The server does not let root in with this password. Many servers want an SSH key for root. Better make a user just for CamLink there."
+                else ->
+                    "The server does not accept the user $user with this password. It has to be a Linux user of the server: a login that is only meant for its web page, " +
+                        "as on Proxmox, does not work here."
+            }
+            return LoginRefused(why, e)
         }
 
         /** Without these checks the login would just fail, as if the server did not know the key. */

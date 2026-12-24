@@ -6,6 +6,7 @@ import com.naryzach.camlink.sync.BackupLedger
 import com.naryzach.camlink.sync.BackupQueue
 import com.naryzach.camlink.sync.HostKeyChanged
 import com.naryzach.camlink.sync.KeyUnusable
+import com.naryzach.camlink.sync.LoginRefused
 import com.naryzach.camlink.sync.NasWalk
 import com.naryzach.camlink.sync.SendRun
 import com.naryzach.camlink.sync.SftpAuthMode
@@ -16,6 +17,8 @@ import com.naryzach.camlink.sync.Shot
 import com.naryzach.camlink.sync.UploadStopped
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
 import org.apache.sshd.server.SshServer
+import org.apache.sshd.server.auth.password.UserAuthPasswordFactory
+import org.apache.sshd.server.auth.pubkey.UserAuthPublicKeyFactory
 import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider
 import org.apache.sshd.sftp.server.SftpSubsystemFactory
 import org.junit.After
@@ -156,7 +159,7 @@ class SftpSessionTest {
     @Test
     fun `says what is wrong with a login`() {
         val wrong = assertThrows(Exception::class.java) { SftpSession.open(config(password = "wrong")) }
-        assertTrue(SftpClient.explain(wrong), SftpClient.explain(wrong).contains("Authentication failed"))
+        assertTrue(SftpClient.explain(wrong), SftpClient.explain(wrong).contains("does not accept the user ryan"))
         assertFalse(SftpClient.mayPass(wrong))
         val badKey = assertThrows(Exception::class.java) { SftpSession.open(config().copy(authMode = SftpAuthMode.PrivateKey, privateKeyPem = "not a key")) }
         assertTrue(SftpClient.explain(badKey), SftpClient.explain(badKey).contains("cannot be read"))
@@ -184,7 +187,25 @@ class SftpSessionTest {
         }
         val stranger = ByteArrayOutputStream().also { KeyPair.genKeyPair(JSch(), KeyPair.ECDSA, 256).writePrivateKey(it) }.toString()
         val error = assertThrows(Exception::class.java) { SftpSession.open(with(stranger)) }
-        assertTrue(SftpClient.explain(error), SftpClient.explain(error).contains("Authentication failed"))
+        assertTrue(SftpClient.explain(error), SftpClient.explain(error).contains("does not accept this SSH key"))
+        assertFalse(SftpClient.mayPass(error))
+    }
+
+    @Test
+    fun `says which kind of login the server wants`() {
+        sshd.userAuthFactories = listOf(UserAuthPublicKeyFactory.INSTANCE)
+        val noPasswords = assertThrows(LoginRefused::class.java) { SftpSession.open(config()) }
+        assertTrue(SftpClient.explain(noPasswords), SftpClient.explain(noPasswords).contains("only SSH keys"))
+        assertFalse(SftpClient.mayPass(noPasswords))
+        assertEquals("the password must not have been sent", 0, logins.get())
+
+        sshd.userAuthFactories = listOf(UserAuthPasswordFactory.INSTANCE)
+        val key = ByteArrayOutputStream().also { KeyPair.genKeyPair(JSch(), KeyPair.ECDSA, 256).writePrivateKey(it) }.toString()
+        val noKeys = assertThrows(LoginRefused::class.java) { SftpSession.open(config().copy(authMode = SftpAuthMode.PrivateKey, privateKeyPem = key)) }
+        assertTrue(SftpClient.explain(noKeys), SftpClient.explain(noKeys).contains("takes no SSH keys"))
+
+        val root = assertThrows(LoginRefused::class.java) { SftpSession.open(config().copy(username = "root")) }
+        assertTrue(SftpClient.explain(root), SftpClient.explain(root).contains("root"))
     }
 
     @Test

@@ -71,7 +71,7 @@ Meant to take the place of the camera's automatic upload to image.canon. Set up 
 
 ### The account on the server
 
-CamLink needs an account it can log in to with SSH, and a folder that belongs to it. Make one just for this rather than using your own: its login is kept on a phone. On Linux (Proxmox, Debian, Ubuntu), as root:
+CamLink needs an account it can log in to with SSH, and a folder that belongs to it. Make one just for this rather than using your own: its login is kept on a phone. It has to be a Linux user; one that only exists on Proxmox's web page (`name@pve`) cannot log in this way. On Linux (Proxmox, Debian, Ubuntu), as root:
 
 ```bash
 adduser --gecos "" camlink        # asks for a new password, the one to enter in CamLink
