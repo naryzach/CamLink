@@ -208,6 +208,7 @@ class SftpSession private constructor(private val session: Session, private val 
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 12_000
+        private const val SSH_PORT = 22
 
         /** A connection that has gone silent is given up after about three of these. */
         private const val ALIVE_EVERY_MS = 10_000
@@ -260,7 +261,7 @@ class SftpSession private constructor(private val session: Session, private val 
         }
 
         /** Why the login failed, if it did. The library's message ends with the ways to log in that the server offers: "for methods 'publickey,password'". */
-        private fun refusal(config: SftpConfig, e: Exception): LoginRefused? {
+        internal fun refusal(config: SftpConfig, e: Exception): LoginRefused? {
             val message = e.message.orEmpty()
             if (!message.startsWith("Auth fail") && !message.startsWith("Auth cancel")) return null
             val offered = message.substringAfter('\'', "").substringBefore('\'').split(',')
@@ -268,14 +269,17 @@ class SftpSession private constructor(private val session: Session, private val 
             val why = when {
                 config.authMode == SftpAuthMode.PrivateKey ->
                     if ("publickey" !in offered) "The server takes no SSH keys. Log in with a password instead."
-                    else "The server does not accept this SSH key for the user $user. Its public half has to be in that user's file .ssh/authorized_keys on the server."
+                    else "The server does not accept this SSH key for the user $user. Its public half has to be on the server: in that user's file .ssh/authorized_keys, " +
+                        "or, with a program like SFTPGo, in the user's settings there."
                 "password" !in offered && "keyboard-interactive" !in offered -> "The server takes no passwords, only SSH keys. Choose \"SSH key\" and import one."
                 user == "root" -> "The server does not let root in with this password. Many servers want an SSH key for root. Better make a user just for CamLink there."
                 else ->
-                    "The server does not accept the user $user with this password. It has to be a Linux user of the server: a login that is only meant for its web page, " +
-                        "as on Proxmox, does not work here."
+                    "The server does not accept the user $user with this password. It has to be a login for SSH or SFTP: one that is only meant for a web page, as on " +
+                        "Proxmox, or for shared folders does not work here."
             }
-            return LoginRefused(why, e)
+            // the server's own SSH answers there, and does not know the users of a program that runs beside it
+            val port = if (config.port == SSH_PORT) " Check the port too: a program like SFTPGo has its own, often 2022." else ""
+            return LoginRefused(why + port, e)
         }
 
         /** Without these checks the login would just fail, as if the server did not know the key. */

@@ -94,7 +94,7 @@ fun ServerForm(saved: SftpConfig) {
         initiallyExpanded = !saved.isConfigured,
     ) {
         Text(
-            "Any server you can log in to with SSH works: a NAS, Proxmox, Linux, Windows. The password or key is stored encrypted on this phone.",
+            "Any server you can log in to with SSH or SFTP works: a NAS, SFTPGo, Proxmox, Linux, Windows. The password or key is stored encrypted on this phone.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

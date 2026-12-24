@@ -1,6 +1,7 @@
 package com.naryzach.camlink
 
 import com.jcraft.jsch.JSch
+import com.jcraft.jsch.JSchException
 import com.jcraft.jsch.KeyPair
 import com.naryzach.camlink.sync.BackupLedger
 import com.naryzach.camlink.sync.BackupQueue
@@ -206,6 +207,17 @@ class SftpSessionTest {
 
         val root = assertThrows(LoginRefused::class.java) { SftpSession.open(config().copy(username = "root")) }
         assertTrue(SftpClient.explain(root), SftpClient.explain(root).contains("root"))
+    }
+
+    @Test
+    fun `asks for another port when the server's own SSH may have answered`() {
+        // SFTPGo and its like run beside it, with their own users and their own port
+        fun says(config: SftpConfig, methods: String) = SftpSession.refusal(config, JSchException("Auth fail for methods '$methods'"))!!.message!!
+        for (methods in listOf("publickey,password", "publickey")) {
+            assertTrue(says(config().copy(port = 22), methods), says(config().copy(port = 22), methods).contains("Check the port"))
+            assertFalse(says(config().copy(port = 2022), methods), says(config().copy(port = 2022), methods).contains("Check the port"))
+        }
+        assertNull("not a login that failed", SftpSession.refusal(config().copy(port = 22), JSchException("timeout: socket is not established")))
     }
 
     @Test

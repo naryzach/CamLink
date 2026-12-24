@@ -31,7 +31,7 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
   - An **Edit** button in the **Phone** and **NAS** viewers opens a full editor with exposure, curves, color, detail, crop and presets for `.CR3`, `.DNG`, GoPro `.GPR`, JPEG, HEIF, PNG and WebP; see [Photo editor](#photo-editor).
 - **Automatic Backup to Your Own Server**
   - New photos go to your own server by themselves, in full quality, so nothing has to be uploaded to image.canon; see [Automatic backup](#automatic-backup).
-  - Any server with SSH works (NAS, Proxmox, Linux, Windows OpenSSH), at home or over Tailscale.
+  - Any server with SSH or SFTP works (NAS, SFTPGo, Proxmox, Linux, Windows OpenSSH), at home or over Tailscale.
   - The password or SSH key is stored encrypted (Android Keystore, AES-256-GCM), and the server's own key is remembered from the first connection on.
 
 ## GoPro cameras
@@ -73,7 +73,11 @@ Meant to take the place of the camera's automatic upload to image.canon. Set up 
 
 ### The account on the server
 
-CamLink needs an account it can log in to with SSH, and a folder that belongs to it. Make one just for this rather than using your own: its login is kept on a phone. It has to be a Linux user; one that only exists on Proxmox's web page (`name@pve`) cannot log in this way. On Linux (Proxmox, Debian, Ubuntu), as root:
+CamLink needs a login for SSH or SFTP, and a folder that belongs to it. Make one just for this rather than using your own: it is kept on a phone. A login that is only meant for a web page (`name@pve` on Proxmox) or for shared folders (SMB) does not work. There are two ways.
+
+**With a file server program such as [SFTPGo](https://github.com/drakkan/sftpgo).** Better when several apps keep their backups on the same server: each gets a login of its own and sees only its own folder, and none of these logins opens the server itself. Make a user `camlink` there. In CamLink, enter the server's address, SFTPGo's port (2022 unless you changed it), the user `camlink`, its password and the folder `/photos`, which CamLink makes itself. If SFTPGo runs in a container, keep its folder `/var/lib/sftpgo` outside of it: the server's key is in there, and CamLink sends nothing more to a server whose key has changed.
+
+**With a Linux user** (Proxmox, Debian, Ubuntu), as root:
 
 ```bash
 adduser --gecos "" camlink        # asks for a new password, the one to enter in CamLink
@@ -82,7 +86,7 @@ mkdir -p /srv/photos && chown camlink: /srv/photos
 
 In CamLink, enter the server's address, port 22, the user `camlink`, the password and the folder `/srv/photos`. On Proxmox, choose a folder on the disk with the most room (`df -h` lists them); `/srv/photos` is on the system disk.
 
-To log in with a key instead, put its public half on the server and import the private one in CamLink:
+To log in with a key instead, put its public half on the server and import the private one in CamLink. In SFTPGo it goes into the user's settings; for a Linux user:
 
 ```bash
 install -d -m 700 -o camlink -g camlink /home/camlink/.ssh
