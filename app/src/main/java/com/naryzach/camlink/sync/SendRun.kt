@@ -1,7 +1,6 @@
 package com.naryzach.camlink.sync
 
 import com.jcraft.jsch.JSchException
-import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
@@ -63,10 +62,10 @@ class SendRun(
     companion object {
         private const val MAX_IN_A_ROW = 3
 
-        /** The waiting files of [queue] as jobs. A file is deleted from the phone once it is on the server; before that [keep] gets its small picture. */
-        fun jobsOf(queue: BackupQueue, keep: (remotePath: String, thumb: File) -> Unit = { _, _ -> }): List<Job> = queue.items().map { item ->
+        /** The waiting files of [queue] as jobs. A file is deleted from the phone once it is on the server; before that [keep] takes from it what is still needed. */
+        fun jobsOf(queue: BackupQueue, keep: (remotePath: String, item: BackupQueue.Item) -> Unit = { _, _ -> }): List<Job> = queue.items().map { item ->
             Job(item.shot, open = { item.file.inputStream() }) { path ->
-                if (item.thumb.isFile) runCatching { keep(path, item.thumb) }
+                runCatching { keep(path, item) }
                 queue.remove(item)
             }
         }

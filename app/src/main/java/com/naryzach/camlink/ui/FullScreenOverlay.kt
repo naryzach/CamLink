@@ -5,11 +5,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -26,6 +29,9 @@ private class OverlayHost {
 
 private val LocalOverlayHost = staticCompositionLocalOf<OverlayHost> { error("FullScreenOverlay needs an OverlayRoot above it") }
 
+/** Whether an overlay is in its place already. When a static value like this one changes, everything below it is composed again. */
+private val LocalInPlace = staticCompositionLocalOf { false }
+
 @Composable
 fun OverlayRoot(content: @Composable () -> Unit) {
     val host = remember { OverlayHost() }
@@ -34,7 +40,15 @@ fun OverlayRoot(content: @Composable () -> Unit) {
         Box(if (host.shown != null) Modifier.fillMaxSize().clearAndSetSemantics {} else Modifier.fillMaxSize()) {
             CompositionLocalProvider(LocalOverlayHost provides host, content = content)
         }
-        host.shown?.let { key(it) { it.content() } }
+        host.shown?.let {
+            key(it) {
+                // Compose forgets a change to something that is only being put in place, when the change comes from another composition such as a page in
+                // the Scaffold. An overlay that got its data in that very moment would never show it. So everything is composed once more after that.
+                var isInPlace by remember { mutableStateOf(false) }
+                CompositionLocalProvider(LocalInPlace provides isInPlace, content = it.content)
+                SideEffect { isInPlace = true }
+            }
+        }
     }
 }
 

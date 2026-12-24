@@ -5,7 +5,9 @@ import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.map.PhotoPlaces
 import com.naryzach.camlink.media.Cr3Extractor
+import com.naryzach.camlink.raw.PiecesSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,6 +18,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /** Controls browsing, thumbnail loading, and downloading photos from the camera over the shared [CameraWifiHub] session. */
@@ -54,6 +57,7 @@ object PhotosController {
     @Volatile
     private var leaveWhenDone = false
     private val thumbRequested = ConcurrentHashMap.newKeySet<Int>()
+    private val placeRequested = ConcurrentHashMap.newKeySet<Int>()
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -123,6 +127,7 @@ object PhotosController {
         appContext = app
         active = true
         thumbRequested.clear()
+        placeRequested.clear()
         if (CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connected && _ui.value.items.isNotEmpty()) {
             // Instant reuse of already-loaded card list!
             loadedForSession = true
@@ -141,6 +146,7 @@ object PhotosController {
         active = true
         loadedForSession = false
         thumbRequested.clear()
+        placeRequested.clear()
         _ui.value = UiState(phase = Phase.Connecting, message = "Waking camera Wi-Fi…", connectingSinceMs = System.currentTimeMillis())
         CameraWifiHub.retry(app, CameraWifiHub.Consumer.Photos)
     }
@@ -151,6 +157,7 @@ object PhotosController {
         active = true
         loadedForSession = false
         thumbRequested.clear()
+        placeRequested.clear()
         _ui.value = UiState(
             phase = Phase.Connecting,
             message = "Joining $ssid…",
@@ -166,6 +173,7 @@ object PhotosController {
         active = true
         loadedForSession = false
         thumbRequested.clear()
+        placeRequested.clear()
         _ui.value = UiState(
             phase = Phase.Connecting,
             message = "Looking for camera on current Wi-Fi…",
@@ -194,6 +202,7 @@ object PhotosController {
         leaveWhenDone = false
         loadedForSession = false
         thumbRequested.clear()
+        placeRequested.clear()
         CameraWifiHub.clearLowPriority()
         CameraWifiHub.release(CameraWifiHub.Consumer.Photos)
         _ui.value = UiState()
@@ -203,6 +212,7 @@ object PhotosController {
         if (storageId == _ui.value.selectedStorageId) return
         _ui.update { it.copy(selectedStorageId = storageId, items = emptyList(), notice = "Loading card…") }
         thumbRequested.clear()
+        placeRequested.clear()
         CameraWifiHub.clearLowPriority()
         CameraWifiHub.enqueue { cam -> loadStorage(cam, storageId) }
     }
@@ -214,17 +224,47 @@ object PhotosController {
         CameraWifiHub.enqueue { cam -> loadStorage(cam, sid) }
     }
 
+    /** Has the small picture of [item] fetched, and then where it was taken. */
     fun requestThumbnail(context: Context, item: CameraMediaItem) {
-        if (item.handle in _ui.value.thumbPaths) return
+        if (item.handle in _ui.value.thumbPaths) return requestPlace(item)
         val cached = thumbFile(context, item)
         if (cached.isFile && cached.length() > 64) {
             _ui.update { it.copy(thumbPaths = it.thumbPaths + (item.handle to cached.absolutePath)) }
-            return
+            return requestPlace(item)
         }
         if (thumbRequested.add(item.handle)) {
             val app = context.applicationContext
-            CameraWifiHub.enqueueLowPriority { cam -> fetchThumb(app, cam, item) }
+            CameraWifiHub.enqueueLowPriority { cam ->
+                fetchThumb(app, cam, item)
+                requestPlace(item) // gets in line behind the pictures that are still to come
+            }
         }
+    }
+
+    private fun requestPlace(item: CameraMediaItem) {
+        if (PhotoPlaces.isMissing(item.filename, item.sizeBytes) && placeRequested.add(item.handle)) CameraWifiHub.enqueueLowPriority { cam -> findPlace(cam, item) }
+    }
+
+    private fun findPlace(camera: RemoteCamera, item: CameraMediaItem) =
+        PhotoPlaces.look(item.filename, item.sizeBytes) { PiecesSource(item.sizeBytes) { offset, count -> camera.read(item, offset, count) } }
+
+    /** Finds out where all of [items] were taken, the first ones first, for as long as it is not canceled. [onLeft] hears how many are still to come. */
+    suspend fun findPlaces(items: List<CameraMediaItem>, onLeft: (Int) -> Unit) {
+        val missing = items.filter { PhotoPlaces.isMissing(it.filename, it.sizeBytes) }
+        var left = missing.size
+        onLeft(left)
+        // a few at a time: they are quick, and the camera is there for others in between
+        for (some in missing.chunked(8)) {
+            try {
+                CameraWifiHub.run { cam -> some.forEach { findPlace(cam, it) } }
+            } catch (e: IOException) {
+                log("stopped looking for places: ${e.message}")
+                break
+            }
+            left -= some.size
+            onLeft(left)
+        }
+        onLeft(0)
     }
 
     fun download(context: Context, items: List<CameraMediaItem>, mode: String = CameraPrefs.current.downloadMode) {

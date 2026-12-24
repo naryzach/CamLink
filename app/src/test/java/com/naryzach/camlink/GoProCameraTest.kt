@@ -33,6 +33,10 @@ private class FakeWebServer(private val answer: (path: String) -> Answer) : Auto
     val host = "127.0.0.1:${socket.localPort}"
     val asked: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
+    /** The part of the file that the last request was about, if it said so. */
+    @Volatile
+    var range: IntRange? = null
+
     init {
         thread(isDaemon = true) {
             while (!socket.isClosed) {
@@ -40,7 +44,8 @@ private class FakeWebServer(private val answer: (path: String) -> Answer) : Auto
                 client.use {
                     val input = it.getInputStream().bufferedReader()
                     val path = input.readLine()?.split(' ')?.getOrNull(1) ?: return@use
-                    while (!input.readLine().isNullOrEmpty()) Unit
+                    val headers = generateSequence { input.readLine()?.ifEmpty { null } }.toList()
+                    range = headers.firstOrNull { h -> h.startsWith("Range: bytes=") }?.substringAfter('=')?.split('-')?.let { (from, to) -> from.toInt()..to.toInt() }
                     asked += path
                     val a = answer(path)
                     val out = it.getOutputStream()
@@ -121,6 +126,24 @@ class GoProCameraTest {
         assertEquals(listOf("GOPR0002.JPG", "GOPR0002.GPR"), camera().listMedia(0).map { it.filename })
         special = { if (it.endsWith(".GPR")) FakeWebServer.Answer(404) else null }
         assertEquals(listOf("GOPR0002.JPG"), camera().listMedia(0).map { it.filename })
+    }
+
+    @Test
+    fun `hands out parts of a file, also when it does not know what a part is`() {
+        val body = ByteArray(9000) { (it / 7).toByte() }
+        val item = camera().listMedia(0).single()
+        for (knows in listOf(true, false)) {
+            special = { path ->
+                if (path != "/videos/DCIM/100GOPRO/GX010001.MP4") null
+                else server.range!!.let { if (knows) FakeWebServer.Answer(206, body.copyOfRange(it.first, minOf(it.last + 1, body.size))) else FakeWebServer.Answer(200, body) }
+            }
+            assertArrayEquals(body.copyOf(16), camera().read(item, 0, 16))
+            assertEquals(0..15, server.range)
+            assertArrayEquals(body.copyOfRange(4000, 8096), camera().read(item, 4000, 4096))
+            assertNull("less than it was asked for", camera().read(item, 8990, 16))
+        }
+        special = { if (it.startsWith("/videos")) FakeWebServer.Answer(404) else null }
+        assertNull(camera().read(item, 0, 16))
     }
 
     @Test

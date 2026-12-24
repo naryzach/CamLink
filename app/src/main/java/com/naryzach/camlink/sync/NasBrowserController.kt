@@ -6,7 +6,9 @@ import android.graphics.BitmapFactory
 import com.naryzach.camlink.data.Hex
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.link.LinkBus
+import com.naryzach.camlink.map.PhotoPlaces
 import com.naryzach.camlink.media.Cr3Extractor
+import com.naryzach.camlink.raw.ChannelSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -139,6 +141,7 @@ object NasBrowserController {
         to.outputStream().use { out ->
             session.fetch(file.remotePath, out) { done, total -> _ui.update { it.copy(downloadProgress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f) } }
         }
+        PhotoPlaces.look(file.filename, file.sizeBytes) { ChannelSource(to) }
     }
 
     private fun tidy(dir: File, keep: Int) = dir.listFiles().orEmpty().sortedByDescending { it.lastModified() }.drop(keep).forEach { it.delete() }

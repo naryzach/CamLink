@@ -44,5 +44,8 @@ interface RemoteCamera : Closeable {
      */
     fun download(item: CameraMediaItem, output: OutputStream, keepGoing: () -> Boolean = { true }, onProgress: (Long, Long) -> Unit = { _, _ -> }): Boolean
 
+    /** [count] bytes of [item] from [offset] on, for a look into it without copying all of it. Null when the camera does not hand them over. */
+    fun read(item: CameraMediaItem, offset: Long, count: Int): ByteArray? = null
+
     fun delete(item: CameraMediaItem): Boolean
 }

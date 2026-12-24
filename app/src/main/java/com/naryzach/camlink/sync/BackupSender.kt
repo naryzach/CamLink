@@ -22,6 +22,8 @@ import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.EosConnector
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.link.VpnPause
+import com.naryzach.camlink.map.PhotoPlaces
+import com.naryzach.camlink.raw.ChannelSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -205,7 +207,7 @@ object BackupSender {
                         _ui.value = State(true, message = "Sending ${p.name}", number = p.number, total = p.total, bytes = p.bytes, totalBytes = p.totalBytes)
                     },
                     log = ::log,
-                ).go(SendRun.jobsOf(BackupController.queue) { path, thumb -> NasBrowserController.keepThumb(app, path, thumb) } + phoneJobs())
+                ).go(SendRun.jobsOf(BackupController.queue, ::keep) + phoneJobs())
             }
             if (result.sent > 0) SyncPrefs.remember { it.copy(lastSentSec = System.currentTimeMillis() / 1000) }
             result.problem?.let { throw it }
@@ -261,6 +263,12 @@ object BackupSender {
         else " Its address only works inside of Tailscale, and CamLink is not connected through it: switch Tailscale on, and do not leave CamLink out of it in Tailscale's settings."
 
     /** Photos in the phone's gallery. They stay there. */
+    /** The NAS page shows these without fetching the photo again. */
+    private fun keep(path: String, item: BackupQueue.Item) {
+        PhotoPlaces.look(item.shot.name, item.shot.sizeBytes) { ChannelSource(item.file) }
+        if (item.thumb.isFile) NasBrowserController.keepThumb(app, path, item.thumb)
+    }
+
     private fun phoneJobs(): List<SendRun.Job> = phonePhotos().map { photo ->
         SendRun.Job(
             Shot(photo.filename, photo.sizeBytes, photo.takenEpochSec),

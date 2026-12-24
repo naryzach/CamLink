@@ -177,6 +177,8 @@ class GoProCamera(
         return ok
     }
 
+    override fun read(item: CameraMediaItem, offset: Long, count: Int): ByteArray? = http.part(pathOf(item.path), offset, count)
+
     override fun delete(item: CameraMediaItem): Boolean = http.command("/gopro/media/delete/file?path=${item.path}")
 
     override fun close() {

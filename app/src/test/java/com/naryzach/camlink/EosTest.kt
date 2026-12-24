@@ -1,6 +1,7 @@
 package com.naryzach.camlink
 
 import com.naryzach.camlink.data.Hex
+import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.Eos
 import com.naryzach.camlink.eos.EosCamera
 import com.naryzach.camlink.eos.EosEvent
@@ -205,6 +206,7 @@ class EosTest {
                         ptp("Canon Inc.") + ptp("Canon EOS Fake") + ptp("1") + ptp("2")
                     0x9116 -> events
                     0x9153 -> ByteArray(16) + jpeg + ByteArray(4)
+                    0x9174 -> jpeg.copyOf(params[2])
                     else -> null
                 }
                 if (data != null) {
@@ -224,6 +226,8 @@ class EosTest {
         assertTrue(eos.startLiveView())
         assertArrayEquals(jpeg, eos.liveViewFrame())
         assertTrue(eos.zoom(5))
+        // a part of a file that begins after its first 4 GB
+        assertArrayEquals(jpeg.copyOf(3), eos.read(CameraMediaItem(0x3008B7E1, 0x10001, 0xB108, 5_000_000_000, 0, "A.CR3", 0), 0x1_0000_0010, 3))
         eos.close()
         camera.join(3_000)
         server.close()
@@ -234,6 +238,7 @@ class EosTest {
         assertTrue("shutter release: $seen", seen.any { it == "9129:3:" })
         assertTrue("live view switched on: $seen", seen.any { it == "9110::0c000000b0d1000003000000" })
         assertTrue("zoom: $seen", seen.any { it == "9158:5:" })
+        assertTrue("part of a file: $seen", seen.any { it == "9174:3008b7e1,10,3,1,0:" })
     }
 
     private fun ptp(s: String): ByteArray {

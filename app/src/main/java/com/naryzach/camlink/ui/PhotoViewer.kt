@@ -2,6 +2,7 @@ package com.naryzach.camlink.ui
 
 import android.app.Activity
 import android.content.ContextWrapper
+import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
@@ -30,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +46,7 @@ import androidx.core.view.WindowCompat
  * [key] must return the same value for the same picture, so the viewer stays on it when the list changes (a new shot arriving, for example).
  * [page] gets `isCurrent` = true only once a swipe has settled on it: load anything expensive only then. When the list empties, it is asked once more for
  * a picture that is gone, before the viewer closes.
+ * [note] is a line about the picture. It is right under it, or next to its name when the phone lies on its side, where the picture needs all the height.
  */
 @Composable
 fun SwipeViewer(
@@ -53,6 +57,7 @@ fun SwipeViewer(
     subtitle: (Int) -> String,
     onDismiss: () -> Unit,
     topActions: @Composable RowScope.(Int) -> Unit = {},
+    note: @Composable (Int) -> Unit = {},
     bottomActions: @Composable ColumnScope.(Int) -> Unit = {},
     page: @Composable BoxScope.(index: Int, isCurrent: Boolean) -> Unit,
 ) {
@@ -61,6 +66,7 @@ fun SwipeViewer(
         return
     }
     val pager = rememberPagerState(initialPage = initialIndex.coerceIn(0, count - 1)) { count }
+    val isWide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     FullScreenOverlay {
         BackHandler(onBack = onDismiss)
         LightBarIcons()
@@ -81,6 +87,7 @@ fun SwipeViewer(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        if (isWide) Box(Modifier.width(300.dp)) { note(current) }
                         topActions(current)
                         IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "Close") }
                     }
@@ -96,6 +103,7 @@ fun SwipeViewer(
                         }
                     }
                     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!isWide) note(current)
                         bottomActions(current)
                     }
                 }

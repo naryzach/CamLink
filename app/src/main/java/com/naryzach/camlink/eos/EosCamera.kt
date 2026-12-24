@@ -232,6 +232,9 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     override fun download(item: CameraMediaItem, output: java.io.OutputStream, keepGoing: () -> Boolean, onProgress: (Long, Long) -> Unit): Boolean =
         downloadObject(item.handle, item.sizeBytes, output, keepGoing, onProgress)
 
+    override fun read(item: CameraMediaItem, offset: Long, count: Int): ByteArray? =
+        client.operation(EosFiles.OP_EOS_GET_PARTIAL_OBJECT_EX_64, item.handle, offset.toInt(), count, (offset ushr 32).toInt(), 0).run { if (ok) data else null }
+
     override fun delete(item: CameraMediaItem): Boolean = deleteObject(item.handle)
 
     /**

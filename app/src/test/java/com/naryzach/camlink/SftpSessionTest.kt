@@ -262,10 +262,11 @@ class SftpSessionTest {
         wait("L59A0001.CR3", bytes(700_000))
         wait("L59A0002.CR3", bytes(800_000, 7), at = taken + 24 * 3600)
         val thumbs = HashMap<String, Int>()
+        val seen = ArrayList<Long>()
         val names = ArrayList<String>()
         val result = connected {
             SendRun(it, "/photos", ledger, onProgress = { p -> if (names.lastOrNull() != p.name) names += p.name })
-                .go(SendRun.jobsOf(queue) { path, thumb -> thumbs[path] = thumb.readBytes().size })
+                .go(SendRun.jobsOf(queue) { path, item -> if (item.thumb.isFile) thumbs[path] = item.thumb.readBytes().size; seen += item.file.length() })
         }
         assertEquals(2, result.sent)
         assertNull(result.problem)
@@ -276,6 +277,7 @@ class SftpSessionTest {
         val path = ledger.find(Shot("L59A0001.CR3", 700_000, taken))!!.remotePath
         assertArrayEquals(bytes(700_000), File(disk, path).readBytes())
         assertEquals(mapOf(path to 3, ledger.find(Shot("L59A0002.CR3", 800_000, taken + 24 * 3600))!!.remotePath to 3), thumbs)
+        assertEquals("the files are still whole when something is taken from them", listOf(800_000L, 700_000L), seen)
         assertEquals(1, logins.get())
     }
 

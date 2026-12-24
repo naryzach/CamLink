@@ -2,6 +2,7 @@ package com.naryzach.camlink.eos
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import com.naryzach.camlink.link.VpnPause
@@ -211,8 +212,10 @@ object EosConnector {
      * Finds a SocketFactory for an active internet-capable network (cellular, home Wi-Fi, or VPN),
      * so that the photos on the server can be looked at while CamLink is also bound to the camera's no-internet SoftAP.
      */
+    fun findInternetSocketFactory(context: Context, wifiOnly: Boolean = false): SocketFactory? = findInternetNetwork(context, wifiOnly)?.socketFactory
+
     @Suppress("DEPRECATION")
-    fun findInternetSocketFactory(context: Context, wifiOnly: Boolean = false): SocketFactory? {
+    fun findInternetNetwork(context: Context, wifiOnly: Boolean = false): Network? {
         val cm = context.applicationContext.getSystemService(ConnectivityManager::class.java) ?: return null
         val candidates = cm.allNetworks.mapNotNull { net ->
             val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
@@ -227,7 +230,7 @@ object EosConnector {
         val chosen = candidates.firstOrNull { it.second.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }
             ?: candidates.firstOrNull { it.second.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
             ?: candidates.firstOrNull()
-        return chosen?.first?.socketFactory
+        return chosen?.first
     }
 
     private fun openPtpWithRetry(

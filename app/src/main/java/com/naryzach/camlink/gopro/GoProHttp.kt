@@ -58,6 +58,30 @@ class GoProHttp(
         }
     }
 
+    /** [count] bytes of a file from [offset] on. Null when the camera does not have that. */
+    fun part(path: String, offset: Long, count: Int): ByteArray? {
+        val connection = connect(path, READ_TIMEOUT_MS)
+        try {
+            connection.setRequestProperty("Range", "bytes=$offset-${offset + count - 1}")
+            // a server that does not know about ranges sends the whole file, which is broken off then
+            val before = when (connection.responseCode) {
+                HttpURLConnection.HTTP_PARTIAL -> 0L
+                HttpURLConnection.HTTP_OK -> offset
+                else -> return null
+            }
+            val input = connection.inputStream
+            var skipped = 0L
+            while (skipped < before) {
+                val n = input.skip(before - skipped)
+                if (n <= 0) return null
+                skipped += n
+            }
+            return input.readNBytes(count).takeIf { it.size == count }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     /** Copies a file into [output]. True only when every byte the camera announced has arrived. */
     fun download(path: String, output: OutputStream, knownSize: Long, keepGoing: () -> Boolean = { true }, onProgress: (Long, Long) -> Unit): Boolean {
         val connection = connect(path, DOWNLOAD_TIMEOUT_MS)

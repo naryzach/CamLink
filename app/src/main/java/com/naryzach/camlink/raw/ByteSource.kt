@@ -42,6 +42,50 @@ class ChannelSource(private val channel: FileChannel, private val owner: Closeab
     }
 }
 
+/**
+ * A file that is somewhere else and comes in pieces, only the ones that are read. [load] gives a part of it. When it throws or gives less than it was asked
+ * for, the file cannot be read, and what a reader makes of it means nothing: see [failed].
+ */
+class PiecesSource(override val size: Long, private val load: (offset: Long, count: Int) -> ByteArray?) : ByteSource {
+    private val pieces = HashMap<Long, ByteArray>()
+
+    @Volatile
+    var failed = false
+        private set
+
+    @Synchronized
+    override fun read(offset: Long, count: Int): ByteArray {
+        if (offset < 0 || count < 0 || offset + count > size) throw RawException("The file is cut short.")
+        val out = ByteArray(count)
+        var done = 0
+        while (done < count) {
+            val number = (offset + done) / PIECE
+            val piece = pieces.getOrPut(number) { fetch(number * PIECE) }
+            val from = (offset + done - number * PIECE).toInt()
+            val much = min(count - done, piece.size - from)
+            piece.copyInto(out, done, from, from + much)
+            done += much
+        }
+        return out
+    }
+
+    private fun fetch(offset: Long): ByteArray {
+        val wanted = min(PIECE, size - offset).toInt()
+        val piece = if (failed) null else runCatching { load(offset, wanted) }.getOrNull()
+        if (piece == null || piece.size < wanted) {
+            failed = true
+            throw EOFException()
+        }
+        return piece
+    }
+
+    override fun close() = Unit
+
+    private companion object {
+        const val PIECE = 1L shl 16
+    }
+}
+
 /** A picture that is worked out one row at a time: each call fills the start of [out] with the next one. */
 internal fun interface Rows {
     fun next(out: IntArray)

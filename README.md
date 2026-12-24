@@ -25,6 +25,8 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
   - Dual memory card support (`SD1` / `SD2`), single-call bulk listing (5,200+ files in ~2.8 s), lazy thumbnails, and ~74 Mbps chunked downloads.
   - Download RAW (`.CR3`) files as **full-resolution JPEG** (extracted directly from the `.CR3` container in ~17 ms with EXIF + GPS preserved), **original RAW (`.CR3`)**, or **JPEG + RAW**.
   - Browse, view full-screen previews (including `.CR3` RAW extraction), and re-download photos straight from your SFTP/NAS folder—plus 1-tap launch into an optional web gallery (such as **Immich**).
+- **Pins and a Map for Photos with a Location**
+  - A small pin marks every photo that has a location, and a map shows where they were all taken; see [Locations and the map](#locations-and-the-map).
 - **Photo Editor for RAW and JPEG**
   - An **Edit** button in the **Phone** and **NAS** viewers opens a full editor with exposure, curves, color, detail, crop and presets for `.CR3`, `.DNG`, GoPro `.GPR`, JPEG, HEIF, PNG and WebP; see [Photo editor](#photo-editor).
 - **Automatic Backup to Your Own Server**
@@ -93,6 +95,18 @@ echo 'restrict,command="internal-sftp" ssh-ed25519 AAAA... camlink' > /home/caml
 
 Android keeps an app whose connections go through a VPN out of the camera's own Wi-Fi. If your server is only there inside of Tailscale, do **not** leave CamLink out of Tailscale, because then it could not reach the server. Switch on **Pause Tailscale for the camera** on the Sync page instead: CamLink switches Tailscale off while it is in the camera's Wi-Fi and on again afterwards. The rest of the phone is without Tailscale for that time too. With any other VPN, leave CamLink out of it.
 
+## Locations and the map
+
+In **Photos**, an orange pin marks every photo that has a location, whether it is still on the camera, on the phone or on your server. A photo without a pin has none. Open a photo to see the coordinates, and tap **Map** next to them to see the place.
+
+The map button at the top shows all photos of the page that have a location, as small pictures with a number where several were taken close together. Tap one to see which photos those are, and tap a photo there to open it.
+
+- **On the camera**, CamLink reads the beginning of a file once its small picture is on the screen. While the map is open it goes through the whole card, which takes some minutes for thousands of photos; the top of the map says how many are left. It remembers what it has found, also for the same photo on the phone and on the server.
+- **On the server**, only the photos that this phone has sent there or opened before have a pin. CamLink does not fetch the others just to look into them.
+- **Videos** have no pin.
+- **The map comes from [OpenStreetMap](https://www.openstreetmap.org).** CamLink asks you before it loads the first piece, and **Settings → Map** switches it off again. The server of openstreetmap.org then knows which area you look at, as it does when you open the map in a browser. It gets neither your photos nor the pins.
+- What you have seen of the map stays on the phone for a while (up to 60 MB), so it is there without the internet too. In the camera's own Wi-Fi, the rest comes over mobile data.
+
 ## Photo editor
 
 Open a photo in **Photos → Phone** or **Photos → NAS** and tap **Edit**. A RAW file is developed from the sensor's own data, not from the JPEG inside it, so there is more to bring back in bright and dark places and the white balance can be chosen freely.
@@ -136,9 +150,10 @@ All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 contai
 | `com.naryzach.camlink.media` | Pure-Kotlin `.CR3` ISOBMFF full-res JPEG + EXIF/GPS extractor (`Cr3Extractor`) |
 | `com.naryzach.camlink.raw` | Pure-Kotlin RAW decoders: `Cr3File` + `CrxDecoder`, `DngFile` + `LosslessJpeg`, `Vc5Decoder` (GPR), white balance and camera colors |
 | `com.naryzach.camlink.edit` | Photo editor: `EditSettings`, `Planner` (what to draw), `Renderer` (OpenGL ES 3, shaders in `assets/edit/`), `EditSession`, `EditStore` (settings in `files/edits/`), `PhotoSaver` |
+| `com.naryzach.camlink.map` | Where photos were taken: `PhotoPlaces` (what was found, in `files/photo_places.txt`), `MapView` (the arithmetic of the map), `MapTiles` (OpenStreetMap's pictures, with a cache) |
 | `com.naryzach.camlink.data` | `CameraPrefs` and `PhotoStore` (MediaStore gallery saving, and what is known about the saved photos) |
 | `com.naryzach.camlink.sync` | The backup. When: `BackupTrigger`, `BackupMemory`. From the camera to the phone: `BackupController`, `BackupRun`, `BackupPlan` (what is new), `BackupQueue`. From the phone to the server: `BackupSender`, `SendRun`, `SftpSession` (JSch). `BackupLedger` remembers what is on the server; `SyncPrefs` keeps the settings (Keystore AES-GCM) |
-| `com.naryzach.camlink.ui` | Compose UI (`HomeTab`, `PhotosTab`, `LiveScreen`, `EditorScreen`, `SyncTab`, `SettingsTab`) |
+| `com.naryzach.camlink.ui` | Compose UI (`HomeTab`, `PhotosTab`, `PhotoMap`, `LiveScreen`, `EditorScreen`, `SyncTab`, `SettingsTab`) |
 
 ## Building & Testing
 
@@ -169,7 +184,7 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action liveprobe
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action photoprobe
   ```
-  `--es op gopro --es host 10.0.2.2:8080 --ez save true` makes the app talk to a pretend GoPro at that address (in an emulator, `10.0.2.2` is the computer).
+  `--es op gopro --es host 10.0.2.2:8080 --ez save true` makes the app talk to a pretend GoPro at that address (in an emulator, `10.0.2.2` is the computer). `--es op map --es server http://10.0.2.2:8092` makes it load the map from there instead of from OpenStreetMap, whose server is not meant for tests.
 
   To drive the app without touching the phone, use `--es op` with `on`, `off`, `pause`, `resume`, `wake` (connect to a sleeping camera), `photosopen` or `photosleave`.
 - **Trying the release code on a paired phone:** `./gradlew :app:assembleShrunk` builds the shrunk release code under the debug app's id, with the commands above. Install it with `adb install -r` over the debug app (pairing and settings stay), then reinstall the debug APK. Read its log with `adb logcat -s CamLink`.

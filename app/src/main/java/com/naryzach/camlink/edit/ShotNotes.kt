@@ -1,5 +1,6 @@
 package com.naryzach.camlink.edit
 
+import com.naryzach.camlink.map.Place
 import com.naryzach.camlink.raw.ByteSource
 import com.naryzach.camlink.raw.Cr3File
 import com.naryzach.camlink.raw.Tiff
@@ -11,13 +12,20 @@ import java.io.OutputStream
  * What a camera notes about a shot in its files (EXIF): when, how and where it was taken, and with which lens. Read from a photo of any kind, to go
  * into the pictures made from it.
  */
-class ShotNotes private constructor(private val main: Map<Int, TiffValue>, private val exposure: Map<Int, TiffValue>, private val place: Map<Int, TiffValue>) {
+class ShotNotes private constructor(main: Tiff.Ifd?, exposure: Tiff.Ifd?, gps: Tiff.Ifd?) {
+    private val main = pick(main, MAIN)
+    private val exposure = pick(exposure, EXPOSURE)
+    private val gps = pick(gps, PLACE)
+
+    /** Where the photo was taken. Null when the camera did not know. */
+    val place: Place? = gps?.degrees(2, 1, "S")?.let { latitude -> gps.degrees(4, 3, "W")?.let { Place.of(latitude, it) } }
+
     /** The notes for a finished picture of [width] by [height] pixels, as the block that goes to the start of a JPEG. */
     fun toJpegBlock(width: Int, height: Int, withPlace: Boolean): ByteArray {
         val first = main + mapOf(ORIENTATION to short(1), SOFTWARE to text("CamLink"))
         val second = mapOf(EXIF_VERSION to TiffValue(7, 4, "0232".toByteArray())) + exposure +
             mapOf(COLOR_SPACE to short(1), PIXELS_ACROSS to long(width), PIXELS_DOWN to long(height))
-        val third = if (withPlace) place else emptyMap()
+        val third = if (withPlace) gps else emptyMap()
 
         // the main list says where the others are, so their size has to be known first
         fun pointers(exif: Int, gps: Int) = first + (EXIF to long(exif)) + if (third.isEmpty()) emptyMap() else mapOf(GPS to long(gps))
@@ -78,17 +86,17 @@ class ShotNotes private constructor(private val main: Map<Int, TiffValue>, priva
         /** Nothing worth keeping is longer, and everything together has to fit into 64 KB. */
         private const val LONGEST = 800
 
-        /** Null when the file has none, or they can't be made out. */
-        fun read(source: ByteSource): ShotNotes? = runCatching {
+        /** Null when the file has none, or they can't be made out. [most] is how much of a file to search that can have them anywhere. */
+        fun read(source: ByteSource, most: Long = 1L shl 26): ShotNotes? = runCatching {
             val head = source.read(0, 16)
             val start = String(head, 0, 4, Charsets.ISO_8859_1)
             if (String(head, 4, 8, Charsets.ISO_8859_1) == "ftypcrx ") {
                 val blocks = Cr3File(source).exif
-                fun list(name: String, wanted: List<Int>) = pick(blocks[name]?.let { runCatching { Tiff(it).first }.getOrNull() }, wanted)
-                return@runCatching ShotNotes(list("CMT1", MAIN), list("CMT2", EXPOSURE), list("CMT4", PLACE))
+                fun list(name: String) = blocks[name]?.let { runCatching { Tiff(it).first }.getOrNull() }
+                return@runCatching ShotNotes(list("CMT1"), list("CMT2"), list("CMT4"))
             }
-            val tiff = if (start == "II*\u0000" || start == "MM\u0000*") Tiff(source) else Tiff(From(source, find(source, start) ?: return null))
-            ShotNotes(pick(tiff.first, MAIN), pick(tiff.first.children(EXIF).firstOrNull(), EXPOSURE), pick(tiff.first.children(GPS).firstOrNull(), PLACE))
+            val tiff = if (start == "II*\u0000" || start == "MM\u0000*") Tiff(source) else Tiff(From(source, find(source, start, most) ?: return null))
+            ShotNotes(tiff.first, tiff.first.children(EXIF).firstOrNull(), tiff.first.children(GPS).firstOrNull())
         }.getOrNull()
 
         /** Writes [jpeg] with [block] in it. */
@@ -103,13 +111,21 @@ class ShotNotes private constructor(private val main: Map<Int, TiffValue>, priva
             return wanted.mapNotNull { tag -> from.copy(tag)?.takeIf { it.bytes.size <= LONGEST }?.let { tag to it } }.toMap()
         }
 
+        /** An angle: degrees, minutes and seconds, each a fraction, and the letter for the side of the world it is on. */
+        private fun Tiff.Ifd.degrees(tag: Int, side: Int, negative: String): Double? {
+            val parts = numbers(tag)?.takeIf { it.isNotEmpty() } ?: return null
+            val angle = parts[0] + (parts.getOrNull(1) ?: 0.0) / 60 + (parts.getOrNull(2) ?: 0.0) / 3600
+            return if (text(side) == negative) -angle else angle
+        }
+
         /** Where the notes begin in a JPEG, HEIF or PNG. It is easy to see from what is in front of them, so there is no need to understand the rest of the file. */
-        private fun find(source: ByteSource, start: String): Long? {
+        private fun find(source: ByteSource, start: String, most: Long): Long? {
             val isJpeg = start.startsWith("\u00FF\u00D8")
-            val end = minOf(source.size, if (isJpeg) 1L shl 20 else 1L shl 26)
+            val end = minOf(source.size, if (isJpeg) 1L shl 20 else most)
             var at = 0L
+            var much = FIRST_BLOCK
             while (at < end) {
-                val block = source.read(at, minOf(BLOCK.toLong(), source.size - at).toInt())
+                val block = source.read(at, minOf(much.toLong(), source.size - at).toInt())
                 for (i in 0 until block.size - NEEDED) {
                     val skip = when (block[i].toInt()) {
                         'E'.code -> if (block.says(i, "Exif\u0000\u0000")) 6 else continue
@@ -120,12 +136,15 @@ class ShotNotes private constructor(private val main: Map<Int, TiffValue>, priva
                     }
                     if (block.says(i + skip, "II*\u0000") || block.says(i + skip, "MM\u0000*")) return at + i + skip
                 }
-                if (block.size < BLOCK) break
-                at += BLOCK - NEEDED
+                if (block.size < much) break
+                at += much - NEEDED
+                much = BLOCK
             }
             return null
         }
 
+        /** Mostly the notes are right at the start, and the file may be one that comes from a camera. */
+        private const val FIRST_BLOCK = 1 shl 12
         private const val BLOCK = 1 shl 18
         private const val NEEDED = 12
 

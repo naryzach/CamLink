@@ -55,6 +55,8 @@ data class Settings(
     val downloadMode: String = "jpeg",
     /** Switch Tailscale off while the phone is in the camera's network (see [com.naryzach.camlink.link.VpnPause]). Only the user turns this on. */
     val pauseTailscale: Boolean = false,
+    /** The user lets CamLink load maps from OpenStreetMap, which tells its server what they look at. */
+    val mapAllowed: Boolean = false,
     /** The networks that the user has let the phone into, by the Bluetooth address of the camera. */
     val agreedWifi: Map<String, KnownWifi> = emptyMap(),
 ) {
@@ -193,6 +195,7 @@ object CameraPrefs {
             initPath = prefs.getBoolean("init_path", true),
             downloadMode = prefs.getString("download_mode", "jpeg") ?: "jpeg",
             pauseTailscale = prefs.getBoolean("pause_tailscale", false),
+            mapAllowed = prefs.getBoolean("map_allowed", false),
             agreedWifi = KnownWifis.decode(prefs.getString("agreed_wifi", "") ?: ""),
         )
     }
@@ -212,6 +215,7 @@ object CameraPrefs {
             putBoolean("init_path", s.initPath)
             putString("download_mode", s.downloadMode)
             putBoolean("pause_tailscale", s.pauseTailscale)
+            putBoolean("map_allowed", s.mapAllowed)
             putString("agreed_wifi", KnownWifis.encode(s.agreedWifi))
             remove("idle_minutes") // from the app's own sleep timer, replaced by listening to the camera
             putString("other_cameras", SavedCameras.encode(s.otherCameras))

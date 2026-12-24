@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
 import androidx.compose.material.icons.filled.Refresh
@@ -51,7 +52,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -84,6 +88,8 @@ import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.eos.PhotosController
+import com.naryzach.camlink.map.PhotoPlaces
+import com.naryzach.camlink.raw.ChannelSource
 import com.naryzach.camlink.sync.BackupController
 import com.naryzach.camlink.sync.BackupPlan.Companion.shot
 import com.naryzach.camlink.sync.NasBrowserController
@@ -113,6 +119,9 @@ fun PhotosTab() {
     val onPhonePhotos = remember(savedPhotos) { savedPhotos.filter { it.isOnPhone } }
     val onServer = rememberOnServer()
     val backedUpCount = if (nasUi.loadedOnce && !nasUi.more) nasUi.files.size else maxOf(onServer, nasUi.files.size)
+    val cameraUi = PhotosController.ui.collectAsStateWithLifecycle()
+    val isCameraFull by remember { derivedStateOf { cameraUi.value.items.isNotEmpty() } }
+    val map = rememberPhotoMapState()
 
     // no big title: the bottom bar already says "Photos", and the pictures need the room
     Column(
@@ -121,38 +130,50 @@ fun PhotosTab() {
             .padding(start = 8.dp, end = 8.dp, top = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Equal-width segmented selector: never overflows or wraps!
-        SegmentedBar(
-            options = listOf(
-                "Camera",
-                if (onPhonePhotos.isEmpty()) "Phone" else "Phone (${onPhonePhotos.size})",
-                if (backedUpCount == 0) "NAS" else "NAS ($backedUpCount)",
-            ),
-            selectedIndex = tabIndex,
-            onSelect = { tabIndex = it },
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            // Equal-width segmented selector: never overflows or wraps!
+            SegmentedBar(
+                options = listOf(
+                    "Camera",
+                    if (onPhonePhotos.isEmpty()) "Phone" else "Phone (${onPhonePhotos.size})",
+                    if (backedUpCount == 0) "NAS" else "NAS ($backedUpCount)",
+                ),
+                selectedIndex = tabIndex,
+                onSelect = { tabIndex = it },
+                modifier = Modifier.weight(1f),
+            )
+            val hasPhotos = when (tabIndex) {
+                0 -> isCameraFull
+                1 -> onPhonePhotos.isNotEmpty()
+                else -> nasUi.files.isNotEmpty()
+            }
+            IconButton(onClick = { map.open(null) }, enabled = hasPhotos, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.Filled.Map, contentDescription = "Show the photos on a map")
+            }
+        }
 
         when (tabIndex) {
-            0 -> CameraPhotosSection(savedPhotos)
+            0 -> CameraPhotosSection(savedPhotos, map)
             1 -> SavedPhotosGrid(
                 photos = onPhonePhotos,
+                map = map,
                 emptyTitle = "No photos on phone yet",
                 emptyHint = "Connect on the Camera tab to browse your SD cards and download photos, original RAW files, and videos.",
             )
-            else -> NasPhotosSection()
+            else -> NasPhotosSection(map)
         }
     }
 }
 
 @Composable
-private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
+private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: PhotoMapState) {
     val context = LocalContext.current
     val ui by PhotosController.ui.collectAsStateWithLifecycle()
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     // EOS Utility and choosing how to save a CR3 make no sense with a GoPro
     val canon = settings.camera?.brand != CameraBrand.GoPro
     var selectedHandles by remember { mutableStateOf(emptySet<Int>()) }
-    var inspecting by remember { mutableStateOf<CameraMediaItem?>(null) }
+    var inspecting by rememberSaveable { mutableStateOf<Int?>(null) } // turning the phone leaves the photo open
     var showSlowPrompt by remember { mutableStateOf(false) }
     var showEosDialog by remember { mutableStateOf(false) }
     var snoozeCount by remember { mutableStateOf(0) }
@@ -379,7 +400,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
                             if (selectedHandles.isNotEmpty()) {
                                 selectedHandles = if (selected) selectedHandles - item.handle else selectedHandles + item.handle
                             } else {
-                                inspecting = item
+                                inspecting = item.handle
                             }
                         },
                         onSelectToggle = {
@@ -401,22 +422,50 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>) {
 
     inspecting?.let { opened ->
         val items = ui.items
-        CameraViewer(
-            items = items,
-            start = items.indexOfFirst { it.handle == opened.handle }.coerceAtLeast(0),
-            thumbPaths = ui.thumbPaths,
-            onPhone = downloadedNames,
-            backedUp = backedUp,
-            selected = selectedHandles,
-            downloadMode = settings.downloadMode,
-            download = ui.download,
-            notice = ui.notice,
-            onToggleSelect = { handle -> selectedHandles = if (handle in selectedHandles) selectedHandles - handle else selectedHandles + handle },
-            onDownload = { item, mode -> PhotosController.download(context, listOf(item), mode) },
-            onDismiss = { inspecting = null },
-        )
+        key(map.turn) {
+            CameraViewer(
+                items = items,
+                start = items.indexOfFirst { it.handle == opened }.coerceAtLeast(0),
+                thumbPaths = ui.thumbPaths,
+                onPhone = downloadedNames,
+                backedUp = backedUp,
+                selected = selectedHandles,
+                downloadMode = settings.downloadMode,
+                download = ui.download,
+                notice = ui.notice,
+                onToggleSelect = { handle -> selectedHandles = if (handle in selectedHandles) selectedHandles - handle else selectedHandles + handle },
+                onDownload = { item, mode -> PhotosController.download(context, listOf(item), mode) },
+                onMap = map::open,
+                onDismiss = { inspecting = null; map.uncover() },
+            )
+        }
     }
+    if (map.isOpen) CameraMap(map, ui.items, ui.thumbPaths, onOpen = { inspecting = it.handle })
 }
+
+/** The camera's photos on the map. While it is open, CamLink goes through the whole card to find out where they were taken. */
+@Composable
+private fun CameraMap(map: PhotoMapState, items: List<CameraMediaItem>, thumbPaths: Map<Int, String>, onOpen: (CameraMediaItem) -> Unit) {
+    val context = LocalContext.current
+    var left by remember { mutableIntStateOf(0) }
+    LaunchedEffect(items) {
+        if (items.isEmpty()) map.close() // the camera is gone
+        PhotosController.findPlaces(items) { left = it }
+    }
+    val photos by rememberMapPhotos(items) { item, known -> MapPhoto.of(item.handle, item.filename, item.sizeBytes, item.epochSeconds, known) }
+    val byHandle = remember(items) { items.associateBy { it.handle } }
+    PhotoMap(
+        map, photos,
+        note = leftText(left),
+        picture = { photo ->
+            byHandle[photo.id]?.let { item -> LaunchedEffect(item) { PhotosController.requestThumbnail(context, item) } }
+            loadBitmapState(thumbPaths[photo.id]).value
+        },
+        onOpen = { photo -> byHandle[photo.id]?.let(onOpen) },
+    )
+}
+
+private fun leftText(count: Int) = if (count > 0) "$count still to look into" else ""
 
 @Composable
 private fun CameraPhotoTile(
@@ -448,17 +497,7 @@ private fun CameraPhotoTile(
             )
         }
 
-        Text(
-            item.kind.badge,
-            color = Color.White,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(4.dp)
-                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-                .padding(horizontal = 4.dp, vertical = 1.dp),
-        )
+        TileNotes(item.kind.badge, item.filename, item.sizeBytes)
 
         Box(
             Modifier
@@ -505,6 +544,7 @@ private fun CameraViewer(
     notice: String,
     onToggleSelect: (Int) -> Unit,
     onDownload: (CameraMediaItem, String) -> Unit,
+    onMap: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -520,6 +560,7 @@ private fun CameraViewer(
             }.orEmpty()
         },
         onDismiss = onDismiss,
+        note = { index -> items.getOrNull(index)?.let { PlaceLine(it.filename, it.sizeBytes, onMap = { onMap(it.handle) }) } },
         bottomActions = { index ->
             items.getOrNull(index)?.let { item ->
                 val busy = download != null
@@ -562,7 +603,8 @@ private fun CameraViewer(
 }
 
 @Composable
-private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyHint: String) {
+private fun SavedPhotosGrid(photos: List<SavedPhoto>, map: PhotoMapState, emptyTitle: String, emptyHint: String) {
+    val context = LocalContext.current
     var viewing by rememberSaveable { mutableStateOf<String?>(null) } // turning the phone, or the editor, leaves the photo open
     val edited by EditStore.edited.collectAsStateWithLifecycle()
     if (photos.isEmpty()) {
@@ -588,6 +630,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
         items(photos, key = { it.id }) { photo ->
             val editedAt = edited[photo.editKey]
             val bmp by rememberTilePicture(photo.thumbPath, photo.editKey, editedAt)
+            LaunchedEffect(photo.id) { findPlace(context, photo) }
             Box(
                 Modifier
                     .aspectRatio(1f)
@@ -603,17 +646,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
                         Text(photo.filename, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                Text(
-                    photo.formatBadge,
-                    color = Color.White,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(4.dp)
-                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                )
+                TileNotes(photo.formatBadge, photo.filename, photo.sizeBytes)
                 if (editedAt != null) EditedMark()
                 if (photo.isBackedUp) {
                     Icon(
@@ -632,13 +665,47 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, emptyTitle: String, emptyH
         }
     }
     viewing?.let { id ->
-        PhoneViewer(photos = photos, start = photos.indexOfFirst { it.id == id }.coerceAtLeast(0), onDismiss = { viewing = null })
+        key(map.turn) {
+            PhoneViewer(
+                photos = photos, start = photos.indexOfFirst { it.id == id }.coerceAtLeast(0), onMap = map::open,
+                onDismiss = { viewing = null; map.uncover() },
+            )
+        }
     }
+    if (map.isOpen) PhoneMap(map, photos, edited, onOpen = { viewing = it })
+}
+
+/** The phone's photos on the map. */
+@Composable
+private fun PhoneMap(map: PhotoMapState, all: List<SavedPhoto>, edited: Map<String, Long>, onOpen: (String) -> Unit) {
+    val context = LocalContext.current
+    var left by remember { mutableIntStateOf(0) }
+    LaunchedEffect(all) {
+        val missing = all.filter { PhotoPlaces.isMissing(it.filename, it.sizeBytes) }
+        missing.forEachIndexed { index, photo ->
+            left = missing.size - index
+            findPlace(context, photo)
+        }
+        left = 0
+    }
+    val photos by rememberMapPhotos(all) { photo, known -> MapPhoto.of(photo.id, photo.filename, photo.sizeBytes, photo.takenEpochSec, known) }
+    val byId = remember(all) { all.associateBy { it.id } }
+    PhotoMap(
+        map, photos,
+        note = leftText(left),
+        picture = { byId[it.id]?.let { photo -> rememberTilePicture(photo.thumbPath, photo.editKey, edited[photo.editKey]).value } },
+        onOpen = { onOpen(it.id as String) },
+    )
+}
+
+/** Looks into a photo on the phone, unless it is known already where it was taken. */
+private suspend fun findPlace(context: Context, photo: SavedPhoto) = withContext(Dispatchers.IO) {
+    PhotoPlaces.look(photo.filename, photo.sizeBytes) { photo.toPhotoFile().openChannel(context).let { (channel, owner) -> ChannelSource(channel, owner) } }
 }
 
 /** Pictures saved on this phone, full screen and swipeable. The arrow opens the file in another app (editing, RAW, video). */
 @Composable
-private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> Unit) {
+private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onMap: (String) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val edited by EditStore.edited.collectAsStateWithLifecycle()
     SwipeViewer(
@@ -660,6 +727,7 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onDismiss: () -> U
                 }
             }
         },
+        note = { index -> photos.getOrNull(index)?.let { PlaceLine(it.filename, it.sizeBytes, onMap = { onMap(it.id) }) } },
         bottomActions = { index ->
             photos.getOrNull(index)?.takeIf { PhotoFile.canEdit(it.filename) }?.let { photo ->
                 Button(onClick = { EditorController.open(context, photo.toPhotoFile()) }, modifier = Modifier.fillMaxWidth()) {
@@ -741,7 +809,7 @@ private fun decodePhonePhoto(context: Context, photo: SavedPhoto): ImageBitmap? 
 }
 
 @Composable
-private fun ColumnScope.NasPhotosSection() {
+private fun ColumnScope.NasPhotosSection(map: PhotoMapState) {
     val context = LocalContext.current
     val cfg by SyncPrefs.config.collectAsStateWithLifecycle()
     val ui by NasBrowserController.ui.collectAsStateWithLifecycle()
@@ -906,17 +974,7 @@ private fun ColumnScope.NasPhotosSection() {
                                 )
                             }
                         }
-                        Text(
-                            file.formatBadge,
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(4.dp)
-                                .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                        )
+                        TileNotes(file.formatBadge, file.filename, file.sizeBytes)
                         Icon(
                             Icons.Filled.CloudDone,
                             contentDescription = "On NAS",
@@ -942,18 +1000,41 @@ private fun ColumnScope.NasPhotosSection() {
 
     viewing?.let { opened ->
         val files = ui.files
-        NasViewer(
-            files = files,
-            start = files.indexOfFirst { it.remotePath == opened }.coerceAtLeast(0),
-            previewPaths = ui.previewPaths,
-            openingFile = ui.openingFile,
-            progress = ui.downloadProgress,
-            saving = ui.saving,
-            notice = ui.notice,
-            galleryUrl = cfg.galleryUrl,
-            onDismiss = { viewing = null },
-        )
+        key(map.turn) {
+            NasViewer(
+                files = files,
+                start = files.indexOfFirst { it.remotePath == opened }.coerceAtLeast(0),
+                previewPaths = ui.previewPaths,
+                openingFile = ui.openingFile,
+                progress = ui.downloadProgress,
+                saving = ui.saving,
+                notice = ui.notice,
+                galleryUrl = cfg.galleryUrl,
+                onMap = map::open,
+                onDismiss = { viewing = null; map.uncover() },
+            )
+        }
     }
+    if (map.isOpen) NasMap(map, ui.files, ui.previewPaths, edited, onOpen = { viewing = it })
+}
+
+/** The server's photos on the map: those that this phone has sent there or looked at. The others would have to be fetched first. */
+@Composable
+private fun NasMap(map: PhotoMapState, files: List<RemoteFile>, previewPaths: Map<String, String>, edited: Map<String, Long>, onOpen: (String) -> Unit) {
+    val photos by rememberMapPhotos(files) { file, known -> MapPhoto.of(file.remotePath, file.filename, file.sizeBytes, file.mtimeEpochSec, known) }
+    val byPath = remember(files) { files.associateBy { it.remotePath } }
+    val unknown = remember(files, photos) { files.count { PhotoPlaces.isMissing(it.filename, it.sizeBytes) } }
+    PhotoMap(
+        map, photos,
+        note = if (unknown > 0) "$unknown not opened on this phone yet" else "",
+        picture = {
+            byPath[it.id]?.let { file ->
+                val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
+                rememberTilePicture(previewPaths[file.remotePath].orEmpty(), editKey, edited[editKey]).value
+            }
+        },
+        onOpen = { onOpen(it.id as String) },
+    )
 }
 
 /** The pictures on the NAS, full screen and swipeable. A preview is fetched only for the picture you stop on. */
@@ -967,6 +1048,7 @@ private fun NasViewer(
     saving: Boolean,
     notice: String,
     galleryUrl: String,
+    onMap: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -992,6 +1074,7 @@ private fun NasViewer(
                 }
             }
         },
+        note = { index -> files.getOrNull(index)?.let { PlaceLine(it.filename, it.sizeBytes, onMap = { onMap(it.remotePath) }) } },
         bottomActions = { index ->
             files.getOrNull(index)?.let { file ->
                 if (saving) {

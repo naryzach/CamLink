@@ -164,6 +164,14 @@ fun SettingsTab(p: PermissionActions) {
             )
         }
 
+        Section("Map") {
+            SwitchRow(
+                "Load maps from OpenStreetMap",
+                "To see where your photos were taken. The server of openstreetmap.org then knows which area you look at.",
+                settings.mapAllowed,
+            ) { on -> CameraPrefs.update { it.copy(mapAllowed = on) } }
+        }
+
         Section("Camera clock") {
             val zone = ZoneId.systemDefault()
             Text(
