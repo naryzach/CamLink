@@ -22,7 +22,9 @@ The list below describes the Canon side. What a GoPro shares with it, and what i
 - **Photos Browser, NAS Viewer & Fast 5 GHz Downloads**
   - Three views: **Camera**, **Phone**, and **NAS**, each with a full-screen viewer you can swipe through.
   - Leaving the Photos tab disconnects the camera's Wi-Fi (after any running download), so the camera can sleep. Opening Live View from Photos keeps the connection.
-  - Dual memory card support (`SD1` / `SD2`), single-call bulk listing (5,200+ files in ~2.8 s), lazy thumbnails, and ~74 Mbps chunked downloads.
+  - Dual memory card support (`SD1` / `SD2`), single-call bulk listing (5,200+ files in ~2.8 s), and ~74 Mbps chunked downloads.
+  - **Sharp previews:** the list and the full-screen viewer show the 1620 × 1080 picture that is in every `.CR3`, and copies of the JPEGs on the card. What is in sight comes first, and a camera that is busy is asked again until every photo has its picture.
+  - **Look before you pick:** tap the circle on a photo to start selecting. The button in the corner of each photo then shows it full screen, where you can swipe through the shots and select them too.
   - Download RAW (`.CR3`) files as **full-resolution JPEG** (extracted directly from the `.CR3` container in ~17 ms with EXIF + GPS preserved), **original RAW (`.CR3`)**, or **JPEG + RAW**.
   - Browse, view full-screen previews (including `.CR3` RAW extraction), and re-download photos straight from your SFTP/NAS folder—plus 1-tap launch into an optional web gallery (such as **Immich**).
 - **Pins and a Map for Photos with a Location**
@@ -105,7 +107,7 @@ In **Photos**, an orange pin marks every photo that has a location, whether it i
 
 The map button at the top shows all photos of the page that have a location, as small pictures with a number where several were taken close together. Tap one to see which photos those are, and tap a photo there to open it.
 
-- **On the camera**, CamLink reads the beginning of a file once its small picture is on the screen. While the map is open it goes through the whole card, which takes some minutes for thousands of photos; the top of the map says how many are left. It remembers what it has found, also for the same photo on the phone and on the server.
+- **On the camera**, CamLink finds the location along with the picture of a photo, both from the beginning of its file. While the map is open it goes through the whole card, which takes some minutes for thousands of photos; the top of the map says how many are left. It remembers what it has found, also for the same photo on the phone and on the server.
 - **On the server**, only the photos that this phone has sent there or opened before have a pin. CamLink does not fetch the others just to look into them.
 - **Videos** have no pin.
 - **The map comes from [OpenStreetMap](https://www.openstreetmap.org).** CamLink asks you before it loads the first piece, and **Settings → Map** switches it off again. The server of openstreetmap.org then knows which area you look at, as it does when you open the map in a browser. It gets neither your photos nor the pins.
@@ -150,8 +152,8 @@ All verified Canon BLE, Wi-Fi handoff, UPnP/SSDP, PTP/IP, EOS opcode, CR3 contai
 | `com.naryzach.camlink.gopro` | GoPro: Bluetooth (`GoProProtocol`, `GoProSession`), HTTP (`GoProCamera`, `GoProMedia`), preview (`MpegTs`, `GoProPreview`) |
 | `com.naryzach.camlink.link` | Always-on `LinkService`, `LinkBus`, `CameraWifi` (`WifiNetworkSpecifier`), `VpnPause` (Tailscale), GPS feed |
 | `com.naryzach.camlink.ptp` | Pure-JVM PTP/IP client (`PtpIp`, `PtpIpClient`) with streaming reads |
-| `com.naryzach.camlink.eos` | Shared `CameraWifiHub`, `EosConnector` (SSDP/UPnP), `EosCamera`, `EosFiles`, `LiveController`, `PhotosController` |
-| `com.naryzach.camlink.media` | Pure-Kotlin `.CR3` ISOBMFF full-res JPEG + EXIF/GPS extractor (`Cr3Extractor`) |
+| `com.naryzach.camlink.eos` | Shared `CameraWifiHub`, `EosConnector` (SSDP/UPnP), `EosCamera`, `EosFiles`, `LiveController`, `PhotosController`, and the pictures of what is on the card: `CameraPictures` (which one to fetch next), `PictureStore` (those kept on the phone, up to 200 MB) |
+| `com.naryzach.camlink.media` | Pure-Kotlin `.CR3` ISOBMFF full-res JPEG + EXIF/GPS extractor (`Cr3Extractor`), and the pictures and notes at the beginning of a photo (`PhotoFront`) |
 | `com.naryzach.camlink.raw` | Pure-Kotlin RAW decoders: `Cr3File` + `CrxDecoder`, `DngFile` + `LosslessJpeg`, `Vc5Decoder` (GPR), white balance and camera colors |
 | `com.naryzach.camlink.edit` | Photo editor: `EditSettings`, `Planner` (what to draw), `Renderer` (OpenGL ES 3, shaders in `assets/edit/`), `EditSession`, `EditStore` (settings in `files/edits/`), `PhotoSaver` |
 | `com.naryzach.camlink.map` | Where photos were taken: `PhotoPlaces` (what was found, in `files/photo_places.txt`), `MapView` (the arithmetic of the map), `MapTiles` (OpenStreetMap's pictures, with a cache) |
@@ -188,7 +190,7 @@ Pushing a tag that matches `versionName` (for example `v0.2.0`) runs [`.forgejo/
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action liveprobe
   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op wifiop --es action photoprobe
   ```
-  `--es op gopro --es host 10.0.2.2:8080 --ez save true` makes the app talk to a pretend GoPro at that address (in an emulator, `10.0.2.2` is the computer). `--es op map --es server http://10.0.2.2:8092` makes it load the map from there instead of from OpenStreetMap, whose server is not meant for tests.
+  `--es op gopro --es host 10.0.2.2:8080 --ez save true` makes the app talk to a pretend GoPro at that address (in an emulator, `10.0.2.2` is the computer), and `--es op canon --es host 10.0.2.2` to a pretend Canon, on the PTP/IP port 15740. `--es op map --es server http://10.0.2.2:8092` makes it load the map from there instead of from OpenStreetMap, whose server is not meant for tests.
 
   To drive the app without touching the phone, use `--es op` with `on`, `off`, `pause`, `resume`, `wake` (connect to a sleeping camera), `photosopen` or `photosleave`.
 - **Trying the release code on a paired phone:** `./gradlew :app:assembleShrunk` builds the shrunk release code under the debug app's id, with the commands above. Install it with `adb install -r` over the debug app (pairing and settings stay), then reinstall the debug APK. Read its log with `adb logcat -s CamLink`.

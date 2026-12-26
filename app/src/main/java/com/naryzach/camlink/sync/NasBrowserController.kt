@@ -49,6 +49,9 @@ object NasBrowserController {
     private const val KEPT_ORIGINALS = 3
     private const val KEPT_PREVIEWS = 40
 
+    /** How many small pictures, of about 80 KB each. */
+    private const val KEPT_THUMBS = 2_000
+
     /** How many files to read at a time. */
     private const val PAGE = 200
 
@@ -76,7 +79,9 @@ object NasBrowserController {
 
     /** Keeps the small picture of a photo that has just been sent. */
     fun keepThumb(context: Context, path: String, thumb: File) {
-        thumb.copyTo(thumbFile(context, path), overwrite = true)
+        val kept = thumbFile(context, path)
+        thumb.copyTo(kept, overwrite = true)
+        tidy(kept.parentFile!!, KEPT_THUMBS)
     }
 
     fun outdated() {

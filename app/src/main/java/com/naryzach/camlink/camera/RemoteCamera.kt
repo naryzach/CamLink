@@ -35,8 +35,14 @@ interface RemoteCamera : Closeable {
 
     fun listMedia(storageId: Int): List<CameraMediaItem> = readMedia(storageId).orEmpty()
 
-    /** A small JPEG of [item], or null when the camera has none. */
+    /** A small JPEG of [item], or null when the camera has none or is busy. */
     fun thumbnail(item: CameraMediaItem): ByteArray?
+
+    /** Whether the camera itself makes larger pictures of its photos for looking at, see [preview]. From the others they have to be read out of the files. */
+    val hasPreviews: Boolean get() = false
+
+    /** A JPEG of a photo that is large enough for a phone's screen, or null when the camera has none or is busy. */
+    fun preview(item: CameraMediaItem): ByteArray? = null
 
     /**
      * Copies [item] into [output]. True only when all of it arrived. [keepGoing] is asked every few megabytes; the copy ends there when it says no,

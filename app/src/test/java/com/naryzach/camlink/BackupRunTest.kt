@@ -115,6 +115,17 @@ class BackupRunTest {
     }
 
     @Test
+    fun `the small picture is made from the photo itself if the phone can do that`() = runTest {
+        val camera = PretendCamera(mutableMapOf(1 to listOf(photo(1), photo(2))))
+        BackupRun(Direct(camera), queue, ledger, today - day, videos = false, { 100_000_000_000 }, { null }, nowSec = { today + 100 }, picture = { file, item ->
+            assertArrayEquals(bytesOf(item), file.readBytes())
+            if (item.filename == "L59A0001.CR3") byteArrayOf(1, 2) else null
+        }).go()
+        val pictures = queue.items().associate { it.shot.name to it.thumb.readBytes().toList() }
+        assertEquals(mapOf("L59A0001.CR3" to listOf<Byte>(1, 2), "L59A0002.CR3" to listOf<Byte>(9)), pictures)
+    }
+
+    @Test
     fun `the next look fetches only what has been added since`() = runTest {
         val camera = PretendCamera(mutableMapOf(1 to listOf(photo(1), photo(2))))
         look(camera)

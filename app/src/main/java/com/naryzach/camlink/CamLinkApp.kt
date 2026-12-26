@@ -16,6 +16,7 @@ class CamLinkApp : Application() {
         com.naryzach.camlink.data.PhotoStore.init(this)
         com.naryzach.camlink.edit.EditStore.init(this)
         com.naryzach.camlink.map.PhotoPlaces.init(this)
+        com.naryzach.camlink.eos.PhotosController.init(this)
         SyncPrefs.init(this)
         val file = File(filesDir, "camlink.log")
         LinkBus.fileSink = { line ->

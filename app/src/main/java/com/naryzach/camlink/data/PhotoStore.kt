@@ -2,19 +2,23 @@ package com.naryzach.camlink.data
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import com.naryzach.camlink.edit.PhotoFile
+import com.naryzach.camlink.edit.PhotoPicture
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 
 /** One file saved to this phone by CamLink, plus its backup state. */
 data class SavedPhoto(
@@ -44,6 +48,9 @@ data class SavedPhoto(
  * [com.naryzach.camlink.sync.BackupLedger]. Persisted as JSON in `files/photo_catalog.json`.
  */
 object PhotoStore {
+    /** A picture for the list with a longest side of no more than this is the camera's own thumbnail. */
+    private const val COARSE = 320
+
     private val _items = MutableStateFlow<List<SavedPhoto>>(emptyList())
     val items: StateFlow<List<SavedPhoto>> = _items.asStateFlow()
 
@@ -64,7 +71,10 @@ object PhotoStore {
         initialized = true
     }
 
-    /** Saves [sourceFile] into Android's MediaStore (`Pictures/CamLink`, `Movies/CamLink`, or `Download/CamLink`) and records it. */
+    /**
+     * Saves [sourceFile] into Android's MediaStore (`Pictures/CamLink`, `Movies/CamLink`, or `Download/CamLink`) and records it. [thumbJpeg] is its picture for
+     * the list; without one it is made from the photo.
+     */
     fun saveToGallery(
         context: Context,
         sourceFile: File,
@@ -102,7 +112,7 @@ object PhotoStore {
         }
 
         val id = "${System.currentTimeMillis()}_${displayName.hashCode().toUInt()}"
-        val savedThumb = saveThumb(id, thumbJpeg, if (mimeType == "image/jpeg") sourceFile else null)
+        val savedThumb = saveThumb(id, thumbJpeg ?: PhotoPicture.tile(context, PhotoFile(displayName, sourceFile.length(), takenEpochSec, file = sourceFile)))
         val photo = SavedPhoto(
             id = id,
             sourceFilename = sourceFilename,
@@ -119,21 +129,39 @@ object PhotoStore {
         return photo
     }
 
-    private fun saveThumb(id: String, provided: ByteArray?, jpegFile: File?): String {
+    private fun saveThumb(id: String, jpeg: ByteArray?): String {
+        if (jpeg == null || jpeg.isEmpty()) return ""
         val out = File(thumbDir, "$id.jpg")
-        if (provided != null && provided.isNotEmpty()) {
-            runCatching { out.writeBytes(provided); return out.absolutePath }
+        return runCatching { out.writeBytes(jpeg); out.absolutePath }.getOrDefault("")
+    }
+
+    /** One after the other: each of them needs a lot of memory for a moment. */
+    private val renewing = Mutex()
+
+    /**
+     * Makes a better picture for the list if a [photo] has only the camera's thumbnail, which older versions took. False when there was nothing to do, or when
+     * the photo can't be read: it may have been deleted in the gallery.
+     */
+    suspend fun renewThumb(context: Context, photo: SavedPhoto): Boolean = withContext(Dispatchers.IO) {
+        if (photo.contentUri.isEmpty() || !(photo.mimeType.startsWith("image/") || PhotoFile.canEdit(photo.filename))) return@withContext false
+        val now = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        if (photo.thumbPath.isNotEmpty()) BitmapFactory.decodeFile(photo.thumbPath, now)
+        if (maxOf(now.outWidth, now.outHeight) > COARSE) return@withContext false
+        renewing.withLock {
+            val jpeg = PhotoPicture.tile(context, PhotoFile(photo.filename, photo.sizeBytes, photo.takenEpochSec, uri = Uri.parse(photo.contentUri))) ?: return@withLock false
+            val out = File(thumbDir, "${photo.id}.jpg")
+            val part = File(out.path + ".new")
+            val done = runCatching { part.writeBytes(jpeg); part.renameTo(out) }.getOrDefault(false)
+            if (done && photo.thumbPath != out.path) setThumb(photo.id, out.path)
+            done
         }
-        if (jpegFile != null && jpegFile.isFile) {
-            runCatching {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                val bmp = BitmapFactory.decodeFile(jpegFile.absolutePath, opts) ?: return ""
-                FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-                bmp.recycle()
-                return out.absolutePath
-            }
-        }
-        return ""
+    }
+
+    @Synchronized
+    private fun setThumb(id: String, path: String) {
+        val next = _items.value.map { if (it.id == id) it.copy(thumbPath = path) else it }
+        _items.value = next
+        save(next)
     }
 
     @Synchronized

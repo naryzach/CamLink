@@ -164,10 +164,17 @@ class GoProCamera(
 
     private fun pathOf(file: String) = "/videos/DCIM/$file"
 
-    override fun thumbnail(item: CameraMediaItem): ByteArray? {
+    override fun thumbnail(item: CameraMediaItem): ByteArray? = picture("thumbnail", item)
+
+    override val hasPreviews get() = true
+
+    /** GoPro calls it a screennail. There is none of a video. */
+    override fun preview(item: CameraMediaItem): ByteArray? = picture("screennail", item)
+
+    private fun picture(kind: String, item: CameraMediaItem): ByteArray? {
         // a RAW file has none of its own; its photo does
         val path = if (item.path.endsWith(".GPR", ignoreCase = true)) item.path.dropLast(4) + ".JPG" else item.path
-        val reply = http.get("/gopro/media/thumbnail?path=${URLEncoder.encode(path, "UTF-8").replace("%2F", "/")}")
+        val reply = http.get("/gopro/media/$kind?path=${URLEncoder.encode(path, "UTF-8").replace("%2F", "/")}")
         return reply.body.takeIf { reply.ok && it.isNotEmpty() }
     }
 

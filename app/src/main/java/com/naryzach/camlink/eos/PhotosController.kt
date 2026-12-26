@@ -1,9 +1,13 @@
 package com.naryzach.camlink.eos
 
 import android.content.Context
+import android.os.SystemClock
+import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.data.PhotoStore
+import com.naryzach.camlink.edit.PhotoFile
+import com.naryzach.camlink.edit.PhotoPicture
 import com.naryzach.camlink.link.LinkBus
 import com.naryzach.camlink.map.PhotoPlaces
 import com.naryzach.camlink.media.Cr3Extractor
@@ -19,9 +23,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
 
-/** Controls browsing, thumbnail loading, and downloading photos from the camera over the shared [CameraWifiHub] session. */
+/** Controls browsing and downloading photos from the camera over the shared [CameraWifiHub] session. */
 object PhotosController {
     enum class Phase { Idle, Connecting, Ready, Failed }
 
@@ -40,8 +43,6 @@ object PhotosController {
         val storages: List<CameraStorage> = emptyList(),
         val selectedStorageId: Int = 0,
         val items: List<CameraMediaItem> = emptyList(),
-        /** Maps object handle -> cached JPEG file path for grid thumbnails. */
-        val thumbPaths: Map<Int, String> = emptyMap(),
         val download: DownloadProgress? = null,
         val notice: String = "",
         val connectMode: CameraWifiHub.ConnectMode = CameraWifiHub.ConnectMode.Auto,
@@ -49,15 +50,16 @@ object PhotosController {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var appContext: Context? = null
     private var active = false
     private var loadedForSession = false
 
     /** The user left the Photos tab while a download was running: disconnect once it has finished. */
     @Volatile
     private var leaveWhenDone = false
-    private val thumbRequested = ConcurrentHashMap.newKeySet<Int>()
-    private val placeRequested = ConcurrentHashMap.newKeySet<Int>()
+
+    /** The pictures of the camera's photos. The screens say which ones they show. */
+    lateinit var pictures: CameraPictures
+        private set
 
     private val _ui = MutableStateFlow(UiState())
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -122,12 +124,21 @@ object PhotosController {
 
     private fun log(line: String) = LinkBus.log("photos: $line")
 
+    /** Called once when the app starts. */
+    fun init(context: Context) {
+        val app = context.applicationContext
+        pictures = CameraPictures(
+            PictureStore(File(app.cacheDir, "camera_pictures"), PICTURES_LIMIT), PhotoPlaces.book, shrink = PhotoPicture::shrink, log = ::log,
+            isCameraWanted = { CameraWifiHub.isWaitedFor },
+        )
+        CameraWifiHub.whenIdle = { camera -> active && _ui.value.phase == Phase.Ready && pictures.step(camera) }
+        scope.launch { File(app.cacheDir, "cam_thumbs").deleteRecursively() } // of older versions, which knew photos by the camera's number only
+    }
+
     fun connect(context: Context) {
         val app = context.applicationContext
-        appContext = app
         active = true
-        thumbRequested.clear()
-        placeRequested.clear()
+        pictures.startOver()
         if (CameraWifiHub.state.value.phase == CameraWifiHub.PhaseState.Connected && _ui.value.items.isNotEmpty()) {
             // Instant reuse of already-loaded card list!
             loadedForSession = true
@@ -142,22 +153,18 @@ object PhotosController {
 
     fun retry(context: Context) {
         val app = context.applicationContext
-        appContext = app
         active = true
         loadedForSession = false
-        thumbRequested.clear()
-        placeRequested.clear()
+        pictures.startOver()
         _ui.value = UiState(phase = Phase.Connecting, message = "Waking camera Wi-Fi…", connectingSinceMs = System.currentTimeMillis())
         CameraWifiHub.retry(app, CameraWifiHub.Consumer.Photos)
     }
 
     fun connectViaEosUtility(context: Context, ssid: String, password: String) {
         val app = context.applicationContext
-        appContext = app
         active = true
         loadedForSession = false
-        thumbRequested.clear()
-        placeRequested.clear()
+        pictures.startOver()
         _ui.value = UiState(
             phase = Phase.Connecting,
             message = "Joining $ssid…",
@@ -169,11 +176,9 @@ object PhotosController {
 
     fun connectOnCurrentWifi(context: Context) {
         val app = context.applicationContext
-        appContext = app
         active = true
         loadedForSession = false
-        thumbRequested.clear()
-        placeRequested.clear()
+        pictures.startOver()
         _ui.value = UiState(
             phase = Phase.Connecting,
             message = "Looking for camera on current Wi-Fi…",
@@ -201,9 +206,6 @@ object PhotosController {
         active = false
         leaveWhenDone = false
         loadedForSession = false
-        thumbRequested.clear()
-        placeRequested.clear()
-        CameraWifiHub.clearLowPriority()
         CameraWifiHub.release(CameraWifiHub.Consumer.Photos)
         _ui.value = UiState()
     }
@@ -211,9 +213,6 @@ object PhotosController {
     fun selectStorage(storageId: Int) {
         if (storageId == _ui.value.selectedStorageId) return
         _ui.update { it.copy(selectedStorageId = storageId, items = emptyList(), notice = "Loading card…") }
-        thumbRequested.clear()
-        placeRequested.clear()
-        CameraWifiHub.clearLowPriority()
         CameraWifiHub.enqueue { cam -> loadStorage(cam, storageId) }
     }
 
@@ -221,28 +220,8 @@ object PhotosController {
         val sid = _ui.value.selectedStorageId
         if (sid == 0) return
         _ui.update { it.copy(notice = "Refreshing…") }
+        pictures.startOver()
         CameraWifiHub.enqueue { cam -> loadStorage(cam, sid) }
-    }
-
-    /** Has the small picture of [item] fetched, and then where it was taken. */
-    fun requestThumbnail(context: Context, item: CameraMediaItem) {
-        if (item.handle in _ui.value.thumbPaths) return requestPlace(item)
-        val cached = thumbFile(context, item)
-        if (cached.isFile && cached.length() > 64) {
-            _ui.update { it.copy(thumbPaths = it.thumbPaths + (item.handle to cached.absolutePath)) }
-            return requestPlace(item)
-        }
-        if (thumbRequested.add(item.handle)) {
-            val app = context.applicationContext
-            CameraWifiHub.enqueueLowPriority { cam ->
-                fetchThumb(app, cam, item)
-                requestPlace(item) // gets in line behind the pictures that are still to come
-            }
-        }
-    }
-
-    private fun requestPlace(item: CameraMediaItem) {
-        if (PhotoPlaces.isMissing(item.filename, item.sizeBytes) && placeRequested.add(item.handle)) CameraWifiHub.enqueueLowPriority { cam -> findPlace(cam, item) }
     }
 
     private fun findPlace(camera: RemoteCamera, item: CameraMediaItem) =
@@ -287,46 +266,49 @@ object PhotosController {
     }
 
     private fun loadInitialCards(camera: RemoteCamera) {
-        val storages = camera.listStorages()
+        // right after it was woken up the camera may still be reading its card
+        val storages = askUntil({ it.isNotEmpty() }) { camera.listStorages() }
         if (storages.isEmpty()) {
             _ui.update { it.copy(phase = Phase.Failed, message = "No memory card found in the camera.") }
             return
         }
-        val firstId = storages.first().id
-        _ui.update { it.copy(phase = Phase.Ready, message = "", storages = storages, selectedStorageId = firstId, notice = "Loading photos…") }
-        loadStorage(camera, firstId)
+        // after a lost connection the same card as before
+        val card = (storages.firstOrNull { it.id == _ui.value.selectedStorageId } ?: storages.first()).id
+        _ui.update { it.copy(phase = Phase.Ready, message = "", storages = storages, selectedStorageId = card, notice = "Loading photos…") }
+        loadStorage(camera, card)
+    }
+
+    /** Asks the camera up to three times, with a break in between, until the answer is [good]. */
+    private fun <T> askUntil(good: (T) -> Boolean, ask: () -> T): T {
+        repeat(2) {
+            ask().let { if (good(it)) return it }
+            Thread.sleep(1_000)
+        }
+        return ask()
     }
 
     private fun loadStorage(camera: RemoteCamera, storageId: Int) {
-        val items = camera.listMedia(storageId)
+        val items = askUntil({ it != null }) { camera.readMedia(storageId) }
+        if (items == null) {
+            log("the camera did not list card 0x%x".format(storageId))
+            _ui.update { it.copy(notice = "The camera did not say what is on its card. Refresh to ask again.") }
+            return
+        }
         log("loaded ${items.size} media items from card 0x%x".format(storageId))
-        val cachedMap = mutableMapOf<Int, String>()
-        val ctx = appContext
-        if (ctx != null) {
-            for (item in items.take(150)) {
-                val f = thumbFile(ctx, item)
-                if (f.isFile && f.length() > 64) cachedMap[item.handle] = f.absolutePath
-            }
-        }
-        _ui.update {
-            it.copy(
-                selectedStorageId = storageId,
-                items = items,
-                thumbPaths = it.thumbPaths + cachedMap,
-                notice = "",
-            )
-        }
+        _ui.update { it.copy(selectedStorageId = storageId, items = items, notice = "") }
     }
 
-    private fun fetchThumb(context: Context, camera: RemoteCamera, item: CameraMediaItem) {
-        val f = thumbFile(context, item)
-        if (!f.isFile || f.length() <= 64) {
-            val jpg = camera.thumbnail(item) ?: return
-            runCatching { f.writeBytes(jpg) }
-        }
-        if (f.isFile && f.length() > 64) {
-            _ui.update { it.copy(thumbPaths = it.thumbPaths + (item.handle to f.absolutePath)) }
-        }
+    /**
+     * To be called between two parts of a file that is copied from the camera: whoever looks at other photos meanwhile should not have to wait for theirs. Nothing
+     * stays empty for the sake of the file, and sharpening what is in sight takes up to about half of the time. A GoPro sends a file in one go, so it can't be
+     * asked for anything else.
+     */
+    fun showInBetween(camera: RemoteCamera) {
+        if (camera.brand == CameraBrand.GoPro) return
+        val start = SystemClock.elapsedRealtime()
+        do {
+            val took = SystemClock.elapsedRealtime() - start
+        } while (took < BLANK_MS && pictures.step(camera, most = if (took < SHARPEN_MS) CameraPictures.IN_SIGHT else CameraPictures.BLANK))
     }
 
     private fun runDownloads(context: Context, camera: RemoteCamera, items: List<CameraMediaItem>, mode: String) {
@@ -343,7 +325,7 @@ object PhotosController {
             val tmpFile = File(tmpDir, item.filename)
             val ok = try {
                 FileOutputStream(tmpFile).use { fos ->
-                    camera.download(item, fos) { done, total ->
+                    camera.download(item, fos, keepGoing = { showInBetween(camera); true }) { done, total ->
                         _ui.update { s -> s.copy(download = DownloadProgress(item.filename, idx + 1, items.size, done, total)) }
                     }
                 }
@@ -357,7 +339,8 @@ object PhotosController {
                 return@forEachIndexed
             }
 
-            val cachedThumb = thumbFile(context, item).takeIf { it.isFile }?.readBytes()
+            // for the list of photos on the phone. Made from the photo itself, because the camera's thumbnail is too coarse; of a video there is nothing else
+            val tile = PhotoPicture.tile(context, PhotoFile(item.filename, tmpFile.length(), item.epochSeconds, file = tmpFile)) ?: pictures.known(item).best?.readBytes()
             try {
                 if (item.kind == MediaKind.Raw && item.filename.uppercase().endsWith(".CR3")) {
                     val baseName = item.filename.substringBeforeLast('.')
@@ -369,14 +352,14 @@ object PhotosController {
                         val extracted = FileOutputStream(jpgTmp).use { Cr3Extractor.extractJpeg(tmpFile, it) }
                         if (extracted && jpgTmp.length() > 1024) {
                             val saved = PhotoStore.saveToGallery(
-                                context, jpgTmp, item.filename, "$baseName.JPG", "image/jpeg", "JPG", item.epochSeconds, cachedThumb,
+                                context, jpgTmp, item.filename, "$baseName.JPG", "image/jpeg", "JPG", item.epochSeconds, tile,
                             )
                             if (saved != null) itemSaved = true
                             log("CR3->JPEG ${item.filename}: ${jpgTmp.length()} B -> ${saved?.contentUri}")
                         } else {
                             log("CR3->JPEG failed for ${item.filename}; saving RAW fallback")
                             val saved = PhotoStore.saveToGallery(
-                                context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, cachedThumb,
+                                context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, tile,
                             )
                             if (saved != null) itemSaved = true
                         }
@@ -384,7 +367,7 @@ object PhotosController {
                     }
                     if (wantRaw) {
                         val saved = PhotoStore.saveToGallery(
-                            context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, cachedThumb,
+                            context, tmpFile, item.filename, item.filename, "application/octet-stream", "RAW", item.epochSeconds, tile,
                         )
                         if (saved != null) itemSaved = true
                         log("saved original RAW ${item.filename}: ${tmpFile.length()} B -> ${saved?.contentUri}")
@@ -392,7 +375,7 @@ object PhotosController {
                     if (itemSaved) savedCount++ else failedCount++
                 } else {
                     val saved = PhotoStore.saveToGallery(
-                        context, tmpFile, item.filename, item.filename, item.mimeType, item.kind.badge, item.epochSeconds, cachedThumb,
+                        context, tmpFile, item.filename, item.filename, item.mimeType, item.kind.badge, item.epochSeconds, tile,
                     )
                     if (saved != null) savedCount++ else failedCount++
                 }
@@ -412,8 +395,10 @@ object PhotosController {
         if (leaveWhenDone) scope.launch { if (leaveWhenDone) disconnect() }
     }
 
-    internal fun thumbFile(context: Context, item: CameraMediaItem): File {
-        val dir = File(context.applicationContext.cacheDir, "cam_thumbs").apply { mkdirs() }
-        return File(dir, "${item.storageId}_${item.handle}.jpg")
-    }
+    /** What the pictures of photos on the camera may take up on the phone: enough for some 350 of the sharp ones. */
+    private const val PICTURES_LIMIT = 200_000_000L
+
+    /** How long a file may have to wait for the pictures of other photos: for sharp ones about as long as copying the next part takes, and longer for photos without any. */
+    private const val SHARPEN_MS = 250L
+    private const val BLANK_MS = 1_500L
 }

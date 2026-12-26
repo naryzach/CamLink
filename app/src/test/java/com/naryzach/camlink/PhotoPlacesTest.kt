@@ -104,7 +104,7 @@ class PhotoPlacesTest {
     @Test
     fun `a piece that does not arrive spoils the whole look`() {
         for (load in listOf<(Long, Int) -> ByteArray?>({ _, _ -> null }, { _, count -> ByteArray(count - 1) }, { _, _ -> throw IOException("gone") })) {
-            val source = PiecesSource(100_000, load)
+            val source = PiecesSource(100_000, load = load)
             assertThrows(IOException::class.java) { source.read(0, 16) }
             assertTrue(source.failed)
         }

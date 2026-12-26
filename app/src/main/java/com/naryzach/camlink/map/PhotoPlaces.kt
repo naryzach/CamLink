@@ -17,7 +17,8 @@ import java.io.File
 
 /** Where the photos were taken, wherever they are: on the camera, on the phone or on the server. */
 object PhotoPlaces {
-    private lateinit var book: PlaceBook
+    internal lateinit var book: PlaceBook
+        private set
 
     /** See [PlaceBook.known]. */
     val known: StateFlow<Map<String, Place?>> get() = book.known

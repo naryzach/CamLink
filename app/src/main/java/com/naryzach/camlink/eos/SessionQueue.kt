@@ -26,6 +26,8 @@ class SessionQueue<C> {
 
     fun poll(): ((C) -> Unit)? = commands.poll()
 
+    val isEmpty: Boolean get() = commands.isEmpty()
+
     /**
      * Has the session run [block] and gives its result. Throws an IOException when there is no session or it ends first.
      *

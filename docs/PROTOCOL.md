@@ -171,6 +171,12 @@ Once joined to `192.168.1.2`, connecting straight to PTP/IP port `15740` will ei
     - `+(recSize - 4)`: `u32` time on the camera's clock, written as if that were UTC (compared with the photos' own data on the R6 II). `CameraClock.trueTime` makes it a true time
 - `0x910A` (`EOS_GetThumbEx`, `handle, 0x32000`) with fallback to standard `0x100A` (`GetThumb`)
 - `0x9174` (`EOS_GetPartialObjectEx64`, `handle, offsetLow, chunkSize, offsetHigh, 0`): 2 MB (`0x200000`) streaming chunks, sustained **~74.4 Mbps** on 5 GHz (16.4 MB `.CR3` in 1.76 s)
+- **Pictures of a `.CR3`** (R6 II): `0x9174` reads any part of a file, and all that is needed is at its beginning.
+  - The first 64 KB have `moov` with Canon's `uuid` box `85c0b687…`: `CMT1` (which way up the photo is), `CMT4` (GPS) and `THMB`, a 160×120 JPEG of which the photo takes the middle 160×107.
+  - After `moov` come a `uuid` box with XMP (65,560 bytes) and the `uuid` box `eaf42b5e…` with `PRVW`, a 1620×1080 JPEG of about 570 KB. Two small reads of the headers find it, a third one gets it.
+  - Neither of the two JPEGs says which way up it is.
+  - Of a JPEG on the card there is only the thumbnail in its EXIF. A larger one is made on the phone, from a copy of the whole file.
+- **Any of these may be refused for a moment**, for which PTP has the code `0x2019` (device busy). A refusal comes at once, so a whole screen of thumbnails can be refused in no time. `CameraPictures` asks again until it has them; the log names the code of each refusal.
 - `0x1008` (`GetObjectInfo`, `handle`): standard PTP single-object metadata (storageId, format, size, UTF-16LE filename, capture timestamp) used for ~5 ms lookups on live capture events
 
 ### Live Capture Events
@@ -294,10 +300,12 @@ The camera is `10.5.5.9:8080` on its own network. Every command is an HTTP GET; 
 | `/gopro/camera/digital_zoom?percent=` | Zoom |
 | `/gopro/camera/set_date_time?date=&time=&tzone=&dst=` | Clock |
 | `/gopro/media/list`, `/thumbnail?path=`, `/delete/file?path=` | Card |
+| `/gopro/media/screennail?path=` | A larger picture, of photos only |
 | `/videos/DCIM/<folder>/<file>` | Download |
 
 ### To check on a real camera
 
 - **Times in the media list** are taken to be local time written as if it were UTC. That comes from a single report for a HERO12 (gopro/OpenGoPro issue 585). If downloads are off by the time zone, look at `CameraClock.trueTime`.
+- **`/gopro/media/screennail`** is taken from the documents; how large these pictures are, and how long they take, is not known.
 - **`.GPR` files:** the documents do not say whether they can be downloaded. CamLink asks for the first one and hides them all if the camera does not have it.
 - **MISSION 1:** the documents describe a second set of status commands with two-byte ids for some newer cameras. CamLink uses the one-byte ones.

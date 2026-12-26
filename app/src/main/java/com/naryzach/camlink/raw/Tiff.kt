@@ -13,6 +13,15 @@ class Tiff(private val source: ByteSource) {
     private val little: Boolean
     val first: Ifd
 
+    /** The directory behind the first one. In a JPEG it is about the small picture that comes with the notes. */
+    val second: Ifd? by lazy {
+        runCatching {
+            val at = u32(source.read(0, 8), 4)
+            val count = u16(source.read(at, 2), 0)
+            ifd(u32(source.read(at + 2 + count * 12L, 4), 0))
+        }.getOrNull()
+    }
+
     init {
         if (source.size < 16) throw RawException("The file is cut short.")
         val head = source.read(0, 8)
@@ -39,6 +48,9 @@ class Tiff(private val source: ByteSource) {
     private fun u16(b: ByteArray, at: Int): Int = if (little) b.u8(at) or (b.u8(at + 1) shl 8) else b.u16be(at)
     private fun i32(b: ByteArray, at: Int): Int = if (little) u16(b, at) or (u16(b, at + 2) shl 16) else b.i32be(at)
     private fun u32(b: ByteArray, at: Int): Long = i32(b, at).toLong() and 0xFFFFFFFFL
+
+    /** Anything else in the file that a tag points to. Null when it is not there. */
+    fun read(offset: Long, count: Int): ByteArray? = runCatching { source.read(offset, count) }.getOrNull()
 
     /** The directory at [offset], or null when there is none there. */
     fun ifd(offset: Long): Ifd? {

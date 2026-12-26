@@ -125,6 +125,8 @@ class DebugReceiver : BroadcastReceiver() {
                     }
                 }
             }
+            // a pretend Canon on a computer instead of a real one: --es host 192.168.1.20, or no host to go back to real cameras
+            "canon" -> CameraPrefs.update { it.copy(cameraIp = intent.getStringExtra("host").orEmpty()) }
             // tiles for the map from a pretend server on a computer: --es server http://192.168.1.20:8092, or none to go back to the real one
             "map" -> com.naryzach.camlink.map.MapTiles.server = intent.getStringExtra("server") ?: com.naryzach.camlink.map.MapTiles.OPEN_STREET_MAP
             // what a camera says about itself: --es power on|asleep|off, for the next --ei seconds 120, and for the last --ei since 70 seconds already,

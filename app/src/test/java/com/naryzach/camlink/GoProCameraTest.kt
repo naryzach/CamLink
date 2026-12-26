@@ -235,6 +235,11 @@ class GoProCameraTest {
         assertTrue("/gopro/media/delete/file?path=100GOPRO/GOPR0002.GPR" in server.asked)
         special = { if ("thumbnail" in it) FakeWebServer.Answer(404) else null }
         assertNull(camera.thumbnail(raw))
+        // the larger ones have a name of their own
+        special = { if ("screennail" in it) FakeWebServer.Answer(200, byteArrayOf(4, 5)) else null }
+        assertTrue(camera.hasPreviews)
+        assertArrayEquals(byteArrayOf(4, 5), camera.preview(raw))
+        assertTrue("/gopro/media/screennail?path=100GOPRO/GOPR0002.JPG" in server.asked)
     }
 
     @Test

@@ -34,7 +34,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.security.SecureRandom
 import java.util.Collections
-import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * Single shared coordinator for the camera's Wi-Fi session: PTP/IP on a Canon, HTTP on a GoPro.
@@ -100,7 +99,13 @@ object CameraWifiHub {
     private var quietBackup = false
 
     private val commands = SessionQueue<RemoteCamera>()
-    private val lowPriority = ConcurrentLinkedQueue<(RemoteCamera) -> Unit>()
+
+    /** Called with the camera whenever neither a command nor Live View needs it. Does one short thing, and says whether there was anything to do. */
+    @Volatile
+    var whenIdle: (RemoteCamera) -> Boolean = { false }
+
+    /** Somebody waits for the camera. If [whenIdle] does something that takes longer, it should make room then. */
+    val isWaitedFor: Boolean get() = !commands.isEmpty
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
@@ -242,7 +247,7 @@ object CameraWifiHub {
         }
     }
 
-    /** Enqueues a high-priority camera command (runs ahead of background thumbnails). */
+    /** Enqueues a camera command (runs ahead of [whenIdle]). */
     fun enqueue(command: (RemoteCamera) -> Unit) {
         commands.add(command)
     }
@@ -258,15 +263,6 @@ object CameraWifiHub {
 
     /** Like [enqueue], for what only a GoPro can do. Dropped when another make is connected. */
     fun enqueueGoPro(command: (GoProCamera) -> Unit) = enqueue { (it as? GoProCamera)?.let(command) }
-
-    /** Enqueues a low-priority task (e.g., thumbnail fetch) that runs when no user command or Live View frame needs the link. */
-    fun enqueueLowPriority(command: (RemoteCamera) -> Unit) {
-        lowPriority.add(command)
-    }
-
-    fun clearLowPriority() {
-        lowPriority.clear()
-    }
 
     fun setZoomLevel(level: Int) {
         _state.update { it.copy(zoomLevel = level) }
@@ -292,7 +288,6 @@ object CameraWifiHub {
     private fun startSession(app: Context) {
         sessionJob?.cancel()
         commands.clear()
-        lowPriority.clear()
         val mode = requestedMode
         _state.value = State(
             phase = PhaseState.Connecting,
@@ -314,7 +309,6 @@ object CameraWifiHub {
         sessionJob?.cancel()
         sessionJob = null
         commands.clear()
-        lowPriority.clear()
         directNetwork?.close()
         directNetwork = null
         if (usedBleHandoff) {
@@ -563,7 +557,7 @@ object CameraWifiHub {
                     _state.update { it.copy(liveViewOn = false, frame = null) }
                 }
 
-                // 3. Stream Live View frame OR run one low-priority thumbnail task
+                // 3. Stream Live View frame OR do one thing that can wait, such as fetching a photo's picture
                 if (camera is EosCamera && camera.liveViewOn) {
                     didWork = true
                     camera.liveViewFrameData()?.let { lv ->
@@ -578,12 +572,8 @@ object CameraWifiHub {
                             }
                         }
                     } ?: delay(35)
-                } else {
-                    val thumbCmd = lowPriority.poll()
-                    if (thumbCmd != null) {
-                        didWork = true
-                        thumbCmd(camera)
-                    }
+                } else if (whenIdle(camera)) {
+                    didWork = true
                 }
 
                 // 4. Poll the camera (setting updates + newly shot photos!)

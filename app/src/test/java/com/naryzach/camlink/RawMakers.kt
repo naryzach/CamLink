@@ -237,8 +237,21 @@ internal fun box(type: String, vararg parts: ByteArray): ByteArray = bigEndian {
     parts.forEach { write(it) }
 }
 
-/** A CR3 with a JPEG, a RAW picture and Canon's notes. [areas] are the first and last photosites of the photo and of the covered edge. */
-internal fun makeCr3(raw: Pair<ByteArray, ByteArray>, jpeg: ByteArray, areas: List<Int>, exif: Map<String, ByteArray>, colorData: IntArray?): ByteArray {
+/** The camera's thumbnail the way it is in a CR3: goes among the notes as "THMB". */
+internal fun thumbnailBox(jpeg: ByteArray): ByteArray = bigEndian { writeInt(0); writeShort(160); writeShort(120); writeInt(jpeg.size); writeShort(1); writeShort(0); write(jpeg) }
+
+/** What comes behind the list of contents in a CR3: something else, and then the camera's preview. */
+internal fun previewBoxes(jpeg: ByteArray): ByteArray =
+    box("uuid", ByteArray(16) { 7 }, ByteArray(65_000)) + box("uuid", bigEndian { writeInt(0xEAF42B5E.toInt()); write(ByteArray(12)); writeLong(1) },
+        box("PRVW", bigEndian { writeInt(0); writeShort(1); writeShort(1620); writeShort(1080); writeShort(1); writeInt(jpeg.size); write(jpeg) }))
+
+/**
+ * A CR3 with a JPEG, a RAW picture and Canon's notes. [areas] are the first and last photosites of the photo and of the covered edge. [behind] comes after the
+ * list of contents.
+ */
+internal fun makeCr3(
+    raw: Pair<ByteArray, ByteArray>, jpeg: ByteArray, areas: List<Int>, exif: Map<String, ByteArray>, colorData: IntArray?, behind: ByteArray = ByteArray(0),
+): ByteArray {
     val notes = colorData?.let { list ->
         val tiff = TiffMaker(ByteOrder.LITTLE_ENDIAN).apply { shorts(0x4001, *list) }.bytes()
         ByteBuffer.allocate(20 + tiff.size).order(ByteOrder.LITTLE_ENDIAN).putInt(20 + tiff.size).putShort(8).putShort(0).putInt(0).putInt(8 + tiff.size).putInt(0).put(tiff).array()
@@ -261,8 +274,8 @@ internal fun makeCr3(raw: Pair<ByteArray, ByteArray>, jpeg: ByteArray, areas: Li
         }
         return box("moov", uuid, *tracks.toTypedArray())
     }
-    val before = start.size + index(0).size + 8L
-    return start + index(before) + box("mdat", *pieces.toTypedArray())
+    val before = start.size + index(0).size + behind.size + 8L
+    return start + index(before) + behind + box("mdat", *pieces.toTypedArray())
 }
 
 // ---- TIFF and DNG
@@ -299,6 +312,14 @@ internal class TiffMaker(private val order: ByteOrder) {
         longs(tag, add(inner.directory(before)))
     }
 
+    private var next = 0
+
+    /** A directory that comes behind this one. */
+    fun next(fill: TiffMaker.() -> Unit) {
+        val inner = TiffMaker(order).apply(fill)
+        next = add(inner.directory(8 + data.size()))
+    }
+
     private fun directory(at: Int): ByteArray {
         val far = at + 2 + 12 * tags.size + 4
         val values = ByteArrayOutputStream()
@@ -313,6 +334,7 @@ internal class TiffMaker(private val order: ByteOrder) {
                 if (v.bytes.size % 2 == 1) values.write(0)
             }
         }
+        list.putInt(next)
         return list.array() + values.toByteArray()
     }
 

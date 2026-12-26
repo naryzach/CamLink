@@ -15,7 +15,17 @@ class Cr3File(private val source: ByteSource) : RawFile {
 
     override val camera: String?
     override val orientation: Int
-    override val previews: List<EmbeddedJpeg>
+
+    /** The smallest picture in the file, 160 by 120 pixels. A photo of another shape has black bars in it. */
+    var thumbnail: EmbeddedJpeg? = null
+        private set
+
+    /** Where the list of contents ends, for [findPreview]. */
+    var contentsEnd = 0L
+        private set
+
+    // only when somebody asks: it is behind the list of contents, and the file may be one that comes from a camera piece by piece
+    override val previews: List<EmbeddedJpeg> by lazy { (jpegs + listOfNotNull(runCatching { findPreview(source, contentsEnd) }.getOrNull())).sortedByDescending { it.width } }
 
     init {
         var at = 0L
@@ -27,14 +37,14 @@ class Cr3File(private val source: ByteSource) : RawFile {
             if (size < 8 || at + size > source.size) break
             if (head.ascii(4, 4) == "moov") {
                 if (size > MAX_INDEX) throw RawException("The file's list of contents is damaged.")
-                readIndex(source.read(at, size.toInt()))
+                readIndex(source.read(at, size.toInt()), at)
+                contentsEnd = at + size
                 found = true
             }
             at += size
         }
         if (!found) throw RawException("The file is damaged: it has no list of contents.")
         for (t in tracks) if (t.isJpeg && t.size in 1..Int.MAX_VALUE) jpegs += EmbeddedJpeg(t.offset, t.size.toInt(), t.width, t.height)
-        previews = jpegs.sortedByDescending { it.width }
         val main = exif["CMT1"]?.let { runCatching { Tiff(it).first }.getOrNull() }
         camera = main?.text(0x110)
         orientation = main?.int(0x112)?.takeIf { it in 1..8 } ?: 1
@@ -86,13 +96,17 @@ class Cr3File(private val source: ByteSource) : RawFile {
         return black.takeIf { b -> b.all { it > range / 128 && it < range / 6 } }
     }
 
-    private fun readIndex(b: ByteArray) {
+    /** [b] is the list of contents, which starts at [place] in the file. */
+    private fun readIndex(b: ByteArray, place: Long) {
         fun inside(from: Int, to: Int): Unit = b.boxes(from, to) { type, start, end ->
             when (type) {
                 "moov" -> inside(start, end)
                 "trak" -> track(b, start, end)?.let { tracks += it }
                 "uuid" -> if (end - start > 16 && b.u32be(start) == CANON_UUID) b.boxes(start + 16, end) { name, s, e ->
                     if (name.startsWith("CMT")) exif[name] = b.copyOfRange(s, e)
+                    if (name == "THMB" && e - s > 18 && b.u16be(s + 16) == JPEG_START) {
+                        thumbnail = EmbeddedJpeg(place + s + 16, minOf(b.u32be(s + 8), e - s - 16L).toInt(), b.u16be(s + 4), b.u16be(s + 6))
+                    }
                 }
             }
         }
@@ -136,10 +150,34 @@ class Cr3File(private val source: ByteSource) : RawFile {
         return if (ok) Track(kind, header, areas, isJpeg, width, height, offset, size) else null
     }
 
-    private companion object {
-        const val MAX_INDEX = 64L * 1024 * 1024
-        const val CANON_UUID = 0x85C0B687L
-        const val EDGE = 16
+    companion object {
+        private const val MAX_INDEX = 64L * 1024 * 1024
+        private const val CANON_UUID = 0x85C0B687L
+        private const val PREVIEW_UUID = 0xEAF42B5EL
+        private const val JPEG_START = 0xFFD8
+        private const val EDGE = 16
+
+        /**
+         * The camera's preview, 1620 by 1080 pixels: sharp enough for a phone's screen, and in front of the photo itself. [contentsEnd] is where the list of
+         * contents ends. Reads only a few bytes. Null when there is none.
+         */
+        fun findPreview(source: ByteSource, contentsEnd: Long): EmbeddedJpeg? {
+            var at = contentsEnd
+            while (at + 64 <= source.size) {
+                val head = source.read(at, 64)
+                val size = head.u32be(0).let { if (it == 1L) head.i64be(8) else it }
+                if (size < 64 || at + size > source.size) return null
+                if (head.ascii(4, 4) == "uuid" && head.u32be(8) == PREVIEW_UUID) {
+                    // the box is not always directly behind the number that says what this is
+                    val box = listOf(32, 24).firstOrNull { head.ascii(it + 4, 4) == "PRVW" } ?: return null
+                    val start = box + 24
+                    val length = head.u32be(box + 20)
+                    return if (length in 64..size - start) EmbeddedJpeg(at + start, length.toInt(), head.u16be(box + 14), head.u16be(box + 16)) else null
+                }
+                at += size
+            }
+            return null
+        }
     }
 }
 

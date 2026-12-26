@@ -1,12 +1,12 @@
 package com.naryzach.camlink.sync
 
 import com.naryzach.camlink.camera.RemoteCamera
+import com.naryzach.camlink.camera.Tattling
 import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.sync.BackupPlan.Companion.shot
 import kotlinx.coroutines.delay
 import java.io.File
 import java.io.IOException
-import java.io.OutputStream
 
 /** One look at the camera's cards: copies what is new on them to the phone, newest first. */
 class BackupRun(
@@ -22,6 +22,8 @@ class BackupRun(
     private val stop: (cameraBattery: Int?) -> Stop?,
     private val onProgress: (Progress) -> Unit = {},
     private val log: (String) -> Unit = {},
+    /** Makes a small picture from a file that has arrived, for the list of what is on the server. Null when it can't; then the camera's has to do. */
+    private val picture: (File, CameraMediaItem) -> ByteArray? = { _, _ -> null },
     private val nowSec: () -> Long = { System.currentTimeMillis() / 1000 },
 ) {
     /** The way to the camera. A connection that was lost comes back by itself. */
@@ -160,7 +162,7 @@ class BackupRun(
                     val out = Tattling(file) { phoneProblem = it }
                     cam.download(item, out, keepGoing = { stop(battery).also { why = it } == null }) { done, _ -> progress(done) }
                 }
-                if (whole) thumb = runCatching { cam.thumbnail(item) }.getOrNull()
+                if (whole) thumb = picture(part, item) ?: runCatching { cam.thumbnail(item) }.getOrNull()
                 whole
             } catch (e: IOException) {
                 // the phone's own trouble is no reason to give up the connection to the camera
@@ -193,18 +195,6 @@ class BackupRun(
         }
         camera.ready()
         return block()
-    }
-
-    /** Tells apart the phone failing to write from the camera failing to send: both are IOExceptions. */
-    private class Tattling(private val out: OutputStream, private val failed: (IOException) -> Unit) : OutputStream() {
-        override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
-
-        override fun write(b: ByteArray, off: Int, len: Int) = try {
-            out.write(b, off, len)
-        } catch (e: IOException) {
-            failed(e)
-            throw e
-        }
     }
 
     companion object {

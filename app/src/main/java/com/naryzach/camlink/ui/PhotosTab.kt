@@ -23,8 +23,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Photo
@@ -52,6 +56,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -61,8 +67,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,6 +96,7 @@ import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
 import com.naryzach.camlink.eos.MediaKind
 import com.naryzach.camlink.eos.PhotosController
+import com.naryzach.camlink.eos.Sight
 import com.naryzach.camlink.map.PhotoPlaces
 import com.naryzach.camlink.raw.ChannelSource
 import com.naryzach.camlink.sync.BackupController
@@ -97,6 +106,7 @@ import com.naryzach.camlink.sync.RemoteFile
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -172,8 +182,12 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: 
     val settings by CameraPrefs.settings.collectAsStateWithLifecycle()
     // EOS Utility and choosing how to save a CR3 make no sense with a GoPro
     val canon = settings.camera?.brand != CameraBrand.GoPro
-    var selectedHandles by remember { mutableStateOf(emptySet<Int>()) }
-    var inspecting by rememberSaveable { mutableStateOf<Int?>(null) } // turning the phone leaves the photo open
+    // turning the phone changes neither what is selected nor which photo is open
+    var selectedHandles by rememberSaveable(stateSaver = listSaver<Set<Int>, Int>({ it.toList() }, { it.toSet() })) { mutableStateOf(emptySet()) }
+    var inspecting by rememberSaveable { mutableStateOf<Int?>(null) }
+    val grid = rememberLazyGridState()
+    StayOnTop(grid, ui.items.firstOrNull()?.handle)
+    val scope = rememberCoroutineScope()
     var showSlowPrompt by remember { mutableStateOf(false) }
     var showEosDialog by remember { mutableStateOf(false) }
     var snoozeCount by remember { mutableStateOf(0) }
@@ -193,6 +207,17 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: 
     // looked up for all of them at once, and not while scrolling
     val backedUp by produceState(emptySet<Int>(), ui.items, ledgerChanges) {
         value = withContext(Dispatchers.Default) { ui.items.filter { ledger.find(it.shot())?.uploaded == true }.mapTo(HashSet()) { it.handle } }
+    }
+
+    LaunchedEffect(ui.phase, ui.items) {
+        // the list is empty while a lost connection is being made again; that is no reason to forget what was selected
+        if (ui.phase == PhotosController.Phase.Idle) selectedHandles = emptySet()
+        else if (ui.items.isNotEmpty()) selectedHandles = ui.items.mapTo(HashSet()) { it.handle }.let { there -> selectedHandles.filterTo(HashSet()) { it in there } }
+    }
+    val toggle = { handle: Int -> selectedHandles = if (handle in selectedHandles) selectedHandles - handle else selectedHandles + handle }
+    val downloadSelected = {
+        PhotosController.download(context, ui.items.filter { it.handle in selectedHandles }, settings.downloadMode)
+        selectedHandles = emptySet()
     }
 
     when (ui.phase) {
@@ -323,11 +348,7 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: 
                     Button(
                         enabled = ui.download == null,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        onClick = {
-                            val chosen = ui.items.filter { it.handle in selectedHandles }
-                            PhotosController.download(context, chosen, settings.downloadMode)
-                            selectedHandles = emptySet()
-                        },
+                        onClick = downloadSelected,
                     ) {
                         Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Text(" Download", maxLines = 1)
@@ -376,36 +397,35 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: 
                 Text(ui.notice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
+            // the pictures of the photos further along are fetched when there is nothing else to do
+            LaunchedEffect(grid, ui.items) {
+                snapshotFlow { grid.layoutInfo.visibleItemsInfo.run { if (isEmpty()) null else first().index..last().index } }.collectLatest { visible ->
+                    if (visible == null) return@collectLatest
+                    delay(150) // while it is scrolled fast this would be a waste
+                    val before = ui.items.take(visible.first).takeLast(EXPECTED_BEFORE).asReversed()
+                    PhotosController.pictures.expect(ui.items.drop(visible.last + 1).take(EXPECTED_AFTER) + before)
+                }
+            }
+
             // 3-column photo grid
             LazyVerticalGrid(
+                state = grid,
                 columns = GridCells.Fixed(3),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 contentPadding = PaddingValues(bottom = 16.dp),
             ) {
-                items(ui.items, key = { it.handle }) { item ->
-                    LaunchedEffect(item.handle) {
-                        PhotosController.requestThumbnail(context, item)
-                    }
-                    val selected = item.handle in selectedHandles
-                    val downloaded = item.filename in downloadedNames
+                itemsIndexed(ui.items, key = { _, item -> item.handle }) { index, item ->
                     CameraPhotoTile(
                         item = item,
-                        thumbPath = ui.thumbPaths[item.handle],
-                        selected = selected,
-                        downloaded = downloaded,
+                        order = index,
+                        selecting = selectedHandles.isNotEmpty(),
+                        selected = item.handle in selectedHandles,
+                        downloaded = item.filename in downloadedNames,
                         backedUp = item.handle in backedUp,
-                        onClick = {
-                            if (selectedHandles.isNotEmpty()) {
-                                selectedHandles = if (selected) selectedHandles - item.handle else selectedHandles + item.handle
-                            } else {
-                                inspecting = item.handle
-                            }
-                        },
-                        onSelectToggle = {
-                            selectedHandles = if (selected) selectedHandles - item.handle else selectedHandles + item.handle
-                        },
+                        onOpen = { inspecting = item.handle },
+                        onSelectToggle = { toggle(item.handle) },
                     )
                 }
             }
@@ -426,27 +446,37 @@ private fun ColumnScope.CameraPhotosSection(savedPhotos: List<SavedPhoto>, map: 
             CameraViewer(
                 items = items,
                 start = items.indexOfFirst { it.handle == opened }.coerceAtLeast(0),
-                thumbPaths = ui.thumbPaths,
                 onPhone = downloadedNames,
                 backedUp = backedUp,
                 selected = selectedHandles,
                 downloadMode = settings.downloadMode,
                 download = ui.download,
                 notice = ui.notice,
-                onToggleSelect = { handle -> selectedHandles = if (handle in selectedHandles) selectedHandles - handle else selectedHandles + handle },
+                onToggleSelect = toggle,
                 onDownload = { item, mode -> PhotosController.download(context, listOf(item), mode) },
+                onDownloadSelected = downloadSelected,
                 onMap = map::open,
-                onDismiss = { inspecting = null; map.uncover() },
+                onShown = { index -> items.getOrNull(index)?.let { inspecting = it.handle } },
+                onDismiss = {
+                    // the list goes on where the last photo was, however far one has swiped
+                    val at = items.indexOfFirst { it.handle == inspecting }
+                    if (at >= 0 && grid.layoutInfo.visibleItemsInfo.none { it.index == at }) scope.launch { grid.scrollToItem(at) }
+                    inspecting = null
+                    map.uncover()
+                },
             )
         }
     }
-    if (map.isOpen) CameraMap(map, ui.items, ui.thumbPaths, onOpen = { inspecting = it.handle })
+    if (map.isOpen) CameraMap(map, ui.items, onOpen = { inspecting = it.handle })
 }
+
+/** For how many photos behind and in front of the ones in sight the small pictures are fetched ahead of time. */
+private const val EXPECTED_AFTER = 36
+private const val EXPECTED_BEFORE = 18
 
 /** The camera's photos on the map. While it is open, CamLink goes through the whole card to find out where they were taken. */
 @Composable
-private fun CameraMap(map: PhotoMapState, items: List<CameraMediaItem>, thumbPaths: Map<Int, String>, onOpen: (CameraMediaItem) -> Unit) {
-    val context = LocalContext.current
+private fun CameraMap(map: PhotoMapState, items: List<CameraMediaItem>, onOpen: (CameraMediaItem) -> Unit) {
     var left by remember { mutableIntStateOf(0) }
     LaunchedEffect(items) {
         if (items.isEmpty()) map.close() // the camera is gone
@@ -457,60 +487,77 @@ private fun CameraMap(map: PhotoMapState, items: List<CameraMediaItem>, thumbPat
     PhotoMap(
         map, photos,
         note = leftText(left),
-        picture = { photo ->
-            byHandle[photo.id]?.let { item -> LaunchedEffect(item) { PhotosController.requestThumbnail(context, item) } }
-            loadBitmapState(thumbPaths[photo.id]).value
-        },
+        picture = { photo -> byHandle[photo.id]?.let { item -> rememberCameraTile(item, order = 0).first } },
         onOpen = { photo -> byHandle[photo.id]?.let(onOpen) },
     )
 }
 
 private fun leftText(count: Int) = if (count > 0) "$count still to look into" else ""
 
+/** The picture of a photo on the camera for a tile, and whether the camera does not hand over any. */
+@Composable
+private fun rememberCameraTile(item: CameraMediaItem, order: Int): Pair<ImageBitmap?, Boolean> {
+    val picture by rememberCameraPicture(item, Sight.Tile, order)
+    val shown by rememberTilePicture(item, picture.best, onUnreadable = { PhotosController.pictures.spoiled(item, it) })
+    return shown to picture.missing
+}
+
+/** A tap opens the photo. While photos are being selected it selects this one, and the button in the corner opens it. */
 @Composable
 private fun CameraPhotoTile(
     item: CameraMediaItem,
-    thumbPath: String?,
+    order: Int,
+    selecting: Boolean,
     selected: Boolean,
     downloaded: Boolean,
     backedUp: Boolean,
-    onClick: () -> Unit,
+    onOpen: () -> Unit,
     onSelectToggle: () -> Unit,
 ) {
-    val bmp by loadBitmapState(thumbPath)
+    val (picture, isMissing) = rememberCameraTile(item, order)
     Box(
         Modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(8.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .then(if (selected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp)) else Modifier)
-            .clickable(onClick = onClick),
+            .clickable(onClick = if (selecting) onSelectToggle else onOpen),
     ) {
-        if (bmp != null) {
-            Image(bitmap = bmp!!, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        if (picture != null) {
+            Image(bitmap = picture, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         } else {
-            Icon(
-                if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Photo,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier.align(Alignment.Center).size(26.dp),
-            )
+            Column(Modifier.align(Alignment.Center).padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    if (item.isVideo) Icons.Filled.Videocam else Icons.Filled.Photo,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.size(26.dp),
+                )
+                if (isMissing) Text(item.filename, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
+        // on top of the picture, which would cover it otherwise
+        if (selected) Box(Modifier.fillMaxSize().border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp)))
 
         TileNotes(item.kind.badge, item.filename, item.sizeBytes)
 
-        Box(
-            Modifier
-                .align(Alignment.TopStart)
-                .padding(4.dp)
-                .size(22.dp)
-                .clip(CircleShape)
-                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f))
-                .clickable(onClick = onSelectToggle),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (selected) {
-                Icon(Icons.Filled.CheckCircle, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(18.dp))
+        // the circle is small, what reacts to a finger is not
+        Box(Modifier.align(Alignment.TopStart).size(38.dp).clickable(onClickLabel = if (selected) "Deselect" else "Select", onClick = onSelectToggle).padding(4.dp)) {
+            Box(
+                Modifier.size(22.dp).clip(CircleShape).background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) Icon(Icons.Filled.CheckCircle, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        if (selecting) {
+            Box(Modifier.align(Alignment.BottomEnd).size(40.dp).clickable(onClick = onOpen).padding(4.dp), contentAlignment = Alignment.BottomEnd) {
+                Icon(
+                    Icons.Filled.Fullscreen,
+                    contentDescription = "Show ${item.filename} full screen",
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp).background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp)).padding(1.dp),
+                )
             }
         }
 
@@ -530,12 +577,11 @@ private fun CameraPhotoTile(
     }
 }
 
-/** The camera's pictures full screen; swipe for the next one. Downloading keeps you here so you can carry on looking. */
+/** The camera's pictures full screen; swipe for the next one. Selecting and downloading keep you here so you can carry on looking. */
 @Composable
 private fun CameraViewer(
     items: List<CameraMediaItem>,
     start: Int,
-    thumbPaths: Map<Int, String>,
     onPhone: Set<String>,
     backedUp: Set<Int>,
     selected: Set<Int>,
@@ -544,10 +590,11 @@ private fun CameraViewer(
     notice: String,
     onToggleSelect: (Int) -> Unit,
     onDownload: (CameraMediaItem, String) -> Unit,
+    onDownloadSelected: () -> Unit,
     onMap: (Int) -> Unit,
+    onShown: (Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val context = LocalContext.current
     SwipeViewer(
         count = items.size,
         initialIndex = start,
@@ -560,6 +607,7 @@ private fun CameraViewer(
             }.orEmpty()
         },
         onDismiss = onDismiss,
+        onShown = onShown,
         note = { index -> items.getOrNull(index)?.let { PlaceLine(it.filename, it.sizeBytes, onMap = { onMap(it.handle) }) } },
         bottomActions = { index ->
             items.getOrNull(index)?.let { item ->
@@ -575,10 +623,20 @@ private fun CameraViewer(
                 }
                 val tight = PaddingValues(horizontal = 4.dp)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onToggleSelect(item.handle) }, modifier = Modifier.weight(1f), contentPadding = tight) {
-                        Text(if (item.handle in selected) "Selected ✓" else "Select", maxLines = 1)
+                    if (item.handle in selected) {
+                        FilledTonalButton(onClick = { onToggleSelect(item.handle) }, modifier = Modifier.weight(1f), contentPadding = tight) {
+                            Icon(Icons.Filled.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(" Selected", maxLines = 1)
+                        }
+                    } else {
+                        OutlinedButton(onClick = { onToggleSelect(item.handle) }, modifier = Modifier.weight(1f), contentPadding = tight) { Text("Select", maxLines = 1) }
                     }
-                    if (item.kind == MediaKind.Raw) {
+                    if (selected.isNotEmpty()) {
+                        // while photos are being selected the button is about all of them, saved the way it says above the list
+                        val hasRaw = remember(items, selected) { items.any { it.handle in selected && it.kind == MediaKind.Raw } }
+                        val way = if (hasRaw) " · " + RAW_PILLS[RAW_MODES.indexOfFirst { it.first == downloadMode }.coerceAtLeast(0)] else ""
+                        Button(onClick = onDownloadSelected, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("Download ${selected.size}$way", maxLines = 1) }
+                    } else if (item.kind == MediaKind.Raw) {
                         FilledTonalButton(onClick = { onDownload(item, "jpeg") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("JPEG", maxLines = 1) }
                         FilledTonalButton(onClick = { onDownload(item, "raw") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("RAW", maxLines = 1) }
                         Button(onClick = { onDownload(item, "both") }, enabled = !busy, modifier = Modifier.weight(1f), contentPadding = tight) { Text("Both", maxLines = 1) }
@@ -588,15 +646,19 @@ private fun CameraViewer(
                 }
             }
         },
-    ) { index, _ ->
+    ) { index, isCurrent ->
         val item = items.getOrNull(index) ?: return@SwipeViewer
-        LaunchedEffect(item.handle) { PhotosController.requestThumbnail(context, item) }
-        val bmp by loadBitmapState(thumbPaths[item.handle])
-        val image = bmp
-        if (image != null) {
-            Image(bitmap = image, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-        } else {
-            CircularProgressIndicator(color = Color.White)
+        val picture by rememberCameraPicture(item, if (isCurrent) Sight.Open else Sight.Beside, order = index)
+        val shown by rememberScreenPicture(item, picture.best) { PhotosController.pictures.spoiled(item, it) }
+        val image = shown
+        when {
+            image != null -> {
+                Image(bitmap = image, contentDescription = item.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                // a sharper one is on its way
+                if (picture.more) CircularProgressIndicator(Modifier.align(Alignment.TopEnd).padding(12.dp).size(20.dp), color = Color.White.copy(alpha = 0.8f), strokeWidth = 2.dp)
+            }
+            picture.missing -> Text(if (picture.more) "The camera does not hand over this picture. CamLink keeps asking." else "There is no picture of this file to show.", color = Color(0xFFB0B8C5), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(24.dp))
+            else -> CircularProgressIndicator(color = Color.White)
         }
         if (item.isVideo) Icon(Icons.Filled.Videocam, contentDescription = "Video", tint = Color.White, modifier = Modifier.size(56.dp))
     }
@@ -620,7 +682,10 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, map: PhotoMapState, emptyT
         }
         return
     }
+    val grid = rememberLazyGridState()
+    StayOnTop(grid, photos.first().id)
     LazyVerticalGrid(
+        state = grid,
         columns = GridCells.Fixed(3),
         modifier = Modifier.fillMaxSize(),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -629,7 +694,7 @@ private fun SavedPhotosGrid(photos: List<SavedPhoto>, map: PhotoMapState, emptyT
     ) {
         items(photos, key = { it.id }) { photo ->
             val editedAt = edited[photo.editKey]
-            val bmp by rememberTilePicture(photo.thumbPath, photo.editKey, editedAt)
+            val bmp by rememberPhoneTile(photo, editedAt)
             LaunchedEffect(photo.id) { findPlace(context, photo) }
             Box(
                 Modifier
@@ -693,7 +758,7 @@ private fun PhoneMap(map: PhotoMapState, all: List<SavedPhoto>, edited: Map<Stri
     PhotoMap(
         map, photos,
         note = leftText(left),
-        picture = { byId[it.id]?.let { photo -> rememberTilePicture(photo.thumbPath, photo.editKey, edited[photo.editKey]).value } },
+        picture = { byId[it.id]?.let { photo -> rememberPhoneTile(photo, edited[photo.editKey]).value } },
         onOpen = { onOpen(it.id as String) },
     )
 }
@@ -742,7 +807,7 @@ private fun PhoneViewer(photos: List<SavedPhoto>, start: Int, onMap: (String) ->
         val full by produceState<ImageBitmap?>(initialValue = null, photo.contentUri, editedAt) {
             value = withContext(Dispatchers.IO) { (if (editedAt != null) decodeEdited(photo.editKey) else null) ?: decodePhonePhoto(context, photo) }
         }
-        val thumb by loadBitmapState(photo.thumbPath.ifEmpty { null })
+        val thumb by rememberScreenPicture(photo.id, photo.thumbPath.ifEmpty { null }?.let(::File))
         val image = full ?: thumb
         if (image != null) {
             Image(bitmap = image, contentDescription = photo.filename, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
@@ -783,13 +848,30 @@ private fun BoxScope.EditedMark() {
     )
 }
 
-/** The picture for a tile of the grid: the edited photo if it was edited, which can change later, or its thumbnail. */
+/** New photos come in at the top of a list, before [first]. Whoever is there gets to see them; by itself the list would stay where it is, with the new ones above it. */
 @Composable
-private fun rememberTilePicture(thumbPath: String, editKey: String, editedAt: Long?) = produceState<ImageBitmap?>(null, thumbPath, editKey, editedAt) {
-    value = withContext(Dispatchers.IO) {
-        val edited = if (editedAt == null) null else BitmapFactory.decodeFile(EditStore.previewFile(editKey).path, BitmapFactory.Options().apply { inSampleSize = 4 })
-        (edited ?: if (thumbPath.isEmpty()) null else BitmapFactory.decodeFile(thumbPath))?.asImageBitmap()
+private fun StayOnTop(grid: LazyGridState, first: Any?) {
+    val shown = remember { arrayOf(first) }
+    SideEffect {
+        if (first == null || first == shown[0]) return@SideEffect
+        if (grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset == 0) grid.requestScrollToItem(0)
+        shown[0] = first
     }
+}
+
+/** What a tile of the grid shows: the edited photo if it was edited, which can change later, or its small picture. */
+@Composable
+private fun tileFile(thumbPath: String?, editKey: String, editedAt: Long?): File? = remember(thumbPath, editKey, editedAt) {
+    EditStore.previewFile(editKey).takeIf { editedAt != null && it.isFile } ?: thumbPath?.ifEmpty { null }?.let(::File)
+}
+
+/** The picture of a photo on the phone for a tile. One that an older version has left is too coarse and gets a better one. */
+@Composable
+private fun rememberPhoneTile(photo: SavedPhoto, editedAt: Long?): State<ImageBitmap?> {
+    val context = LocalContext.current
+    var renewed by remember(photo.id) { mutableIntStateOf(0) }
+    LaunchedEffect(photo.id) { if (editedAt == null && PhotoStore.renewThumb(context, photo)) renewed++ }
+    return rememberTilePicture(photo.id, tileFile(photo.thumbPath, photo.editKey, editedAt), version = editedAt to renewed)
 }
 
 private fun openInAnotherApp(context: Context, photo: SavedPhoto) {
@@ -933,7 +1015,10 @@ private fun ColumnScope.NasPhotosSection(map: PhotoMapState) {
             }
         }
         else -> {
+            val grid = rememberLazyGridState()
+            StayOnTop(grid, ui.files.firstOrNull()?.remotePath)
             LazyVerticalGrid(
+                state = grid,
                 columns = GridCells.Fixed(3),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -943,7 +1028,7 @@ private fun ColumnScope.NasPhotosSection(map: PhotoMapState) {
                 items(ui.files, key = { it.remotePath }) { file ->
                     val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
                     val editedAt = edited[editKey]
-                    val bmp by rememberTilePicture(ui.previewPaths[file.remotePath].orEmpty(), editKey, editedAt)
+                    val bmp by rememberTilePicture(file.remotePath, tileFile(ui.previewPaths[file.remotePath], editKey, editedAt), version = editedAt)
                     Box(
                         Modifier
                             .aspectRatio(1f)
@@ -1030,7 +1115,7 @@ private fun NasMap(map: PhotoMapState, files: List<RemoteFile>, previewPaths: Ma
         picture = {
             byPath[it.id]?.let { file ->
                 val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
-                rememberTilePicture(previewPaths[file.remotePath].orEmpty(), editKey, edited[editKey]).value
+                rememberTilePicture(file.remotePath, tileFile(previewPaths[file.remotePath], editKey, edited[editKey]), version = edited[editKey]).value
             }
         },
         onOpen = { onOpen(it.id as String) },
@@ -1125,7 +1210,7 @@ private fun NasViewer(
                 NasBrowserController.loadPreview(context, file).onFailure { errors[file.remotePath] = it.message ?: "Could not load preview." }
             }
         }
-        val bmp by loadBitmapState(path)
+        val bmp by rememberScreenPicture(file.remotePath, path?.let(::File))
         val editKey = EditStore.keyOf(file.filename, file.sizeBytes)
         val editedAt = edited[editKey]
         val changed by produceState<ImageBitmap?>(null, editKey, editedAt) { value = if (editedAt == null) null else withContext(Dispatchers.IO) { decodeEdited(editKey) } }
@@ -1148,16 +1233,6 @@ private fun NasViewer(
             }
             else -> Icon(Icons.Filled.Photo, contentDescription = null, tint = Color(0xFFB0B8C5), modifier = Modifier.size(48.dp))
         }
-    }
-}
-
-@Composable
-private fun loadBitmapState(path: String?) = produceState<ImageBitmap?>(initialValue = null, key1 = path) {
-    value = if (path.isNullOrEmpty()) null else withContext(Dispatchers.IO) {
-        runCatching {
-            val f = File(path)
-            if (f.isFile) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
-        }.getOrNull()
     }
 }
 

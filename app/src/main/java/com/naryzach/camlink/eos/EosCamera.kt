@@ -47,23 +47,33 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         log("camera session open: $model, ${_props.value.size} settings")
     }
 
-    /** Asks what changed since last time, updates [props]/[available], and returns any newly created object events. */
-    fun pollEvents(): List<EosEvent.ObjectAdded> {
+    /** New files the camera has told about, and how often it was asked in vain what they are: while it writes a shot to the card, it refuses. */
+    private val announced = LinkedHashMap<EosEvent.ObjectAdded, Int>()
+
+    /** Asks what changed since last time and updates [props]/[available]. New photos come out of [poll]. */
+    fun pollEvents() {
         val reply = client.operation(Eos.OP_GET_EVENT)
-        if (!reply.ok) return emptyList()
-        val added = ArrayList<EosEvent.ObjectAdded>()
+        if (!reply.ok) return
         for (event in EosEvents.parse(reply.data)) {
             when (event) {
                 is EosEvent.PropChanged -> _props.value = _props.value + (event.prop to event.value)
                 is EosEvent.AvailList -> _available.value = _available.value + (event.prop to event.values)
-                is EosEvent.ObjectAdded -> added += event
+                is EosEvent.ObjectAdded -> announced.putIfAbsent(event, 0)
                 is EosEvent.Other -> Unit
             }
         }
-        return added
     }
 
-    override fun poll(): List<CameraMediaItem> = pollEvents().mapNotNull { getObjectInfo(it.handle, it.sizeBytes) }.filter { it.isMedia }
+    override fun poll(): List<CameraMediaItem> {
+        pollEvents()
+        val described = ArrayList<CameraMediaItem>()
+        for ((event, tries) in announced.toList()) {
+            val item = getObjectInfo(event.handle, event.sizeBytes)
+            if (item != null && item.isMedia) described += item
+            if (item != null || tries + 1 >= MOST_QUESTIONS) announced.remove(event) else announced[event] = tries + 1
+        }
+        return described
+    }
 
     /** Fetches metadata for a single object handle via standard PTP GetObjectInfo (0x1008). */
     fun getObjectInfo(handle: Int, fallbackSizeBytes: Long = 0L): CameraMediaItem? {
@@ -222,9 +232,17 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
         val ex = client.operation(EosFiles.OP_EOS_GET_THUMB_EX, handle, 0x32000)
         val bytes = if (ex.ok && ex.data.isNotEmpty()) ex.data else {
             val std = client.operation(EosFiles.OP_GET_THUMB, handle)
-            if (std.ok && std.data.isNotEmpty()) std.data else return null
+            if (std.ok && std.data.isNotEmpty()) std.data else return null.also { refused("the thumbnail of 0x%x".format(handle), ex.code) }
         }
         return LiveView.jpegOf(bytes) ?: bytes
+    }
+
+    private val refusals = HashSet<String>()
+
+    /** Notes that the camera refused something, but the same thing only once: it is asked for again and again. */
+    private fun refused(what: String, code: Int) {
+        val line = "the camera refused $what: 0x%04x".format(code)
+        if (refusals.add(line)) log(line)
     }
 
     override fun thumbnail(item: CameraMediaItem): ByteArray? = getThumbnail(item.handle)
@@ -232,8 +250,11 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
     override fun download(item: CameraMediaItem, output: java.io.OutputStream, keepGoing: () -> Boolean, onProgress: (Long, Long) -> Unit): Boolean =
         downloadObject(item.handle, item.sizeBytes, output, keepGoing, onProgress)
 
-    override fun read(item: CameraMediaItem, offset: Long, count: Int): ByteArray? =
-        client.operation(EosFiles.OP_EOS_GET_PARTIAL_OBJECT_EX_64, item.handle, offset.toInt(), count, (offset ushr 32).toInt(), 0).run { if (ok) data else null }
+    override fun read(item: CameraMediaItem, offset: Long, count: Int): ByteArray? {
+        val reply = client.operation(EosFiles.OP_EOS_GET_PARTIAL_OBJECT_EX_64, item.handle, offset.toInt(), count, (offset ushr 32).toInt(), 0)
+        if (!reply.ok) return null.also { refused("a part of ${item.filename}", reply.code) }
+        return reply.data
+    }
 
     override fun delete(item: CameraMediaItem): Boolean = deleteObject(item.handle)
 
@@ -309,5 +330,8 @@ class EosCamera(private val client: PtpIpClient, private val log: (String) -> Un
 
     private companion object {
         const val SESSION_ID = 0x41
+
+        /** How often the camera is asked about a new file. In Live View, where that is most often, this takes 12 seconds. */
+        const val MOST_QUESTIONS = 40
     }
 }

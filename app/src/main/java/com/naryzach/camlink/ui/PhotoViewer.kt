@@ -29,6 +29,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -47,6 +50,7 @@ import androidx.core.view.WindowCompat
  * [page] gets `isCurrent` = true only once a swipe has settled on it: load anything expensive only then. When the list empties, it is asked once more for
  * a picture that is gone, before the viewer closes.
  * [note] is a line about the picture. It is right under it, or next to its name when the phone lies on its side, where the picture needs all the height.
+ * [onShown] hears about every picture that a swipe has settled on.
  */
 @Composable
 fun SwipeViewer(
@@ -56,6 +60,7 @@ fun SwipeViewer(
     title: (Int) -> String,
     subtitle: (Int) -> String,
     onDismiss: () -> Unit,
+    onShown: (Int) -> Unit = {},
     topActions: @Composable RowScope.(Int) -> Unit = {},
     note: @Composable (Int) -> Unit = {},
     bottomActions: @Composable ColumnScope.(Int) -> Unit = {},
@@ -66,6 +71,8 @@ fun SwipeViewer(
         return
     }
     val pager = rememberPagerState(initialPage = initialIndex.coerceIn(0, count - 1)) { count }
+    val shown by rememberUpdatedState(onShown)
+    LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect { shown(it) } }
     val isWide = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     FullScreenOverlay {
         BackHandler(onBack = onDismiss)

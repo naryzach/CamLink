@@ -12,7 +12,11 @@ import com.naryzach.camlink.camera.CameraBrand
 import com.naryzach.camlink.camera.RemoteCamera
 import com.naryzach.camlink.canon.CameraPower
 import com.naryzach.camlink.data.CameraPrefs
+import com.naryzach.camlink.edit.PhotoFile
+import com.naryzach.camlink.edit.PhotoPicture
+import com.naryzach.camlink.eos.CameraMediaItem
 import com.naryzach.camlink.eos.CameraWifiHub
+import com.naryzach.camlink.eos.PhotosController
 import com.naryzach.camlink.gopro.GoProConnector
 import com.naryzach.camlink.link.CameraCommand
 import com.naryzach.camlink.link.Heard
@@ -39,6 +43,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.time.LocalDate
 import java.time.ZoneId
 import kotlin.math.abs
@@ -344,6 +349,7 @@ object BackupController {
                     _ui.value = State(true, "Getting ${p.name}", number = p.number, total = p.total, bytes = p.bytes, totalBytes = p.totalBytes)
                 },
                 log = ::log,
+                picture = { file, item -> PhotoPicture.tile(app, PhotoFile(item.filename, file.length(), item.epochSeconds, file = file)) },
             ).go()
         } finally {
             CameraWifiHub.release(CameraWifiHub.Consumer.AutoBackup)
@@ -361,7 +367,13 @@ object BackupController {
             }
         }
 
-        override suspend fun <T> run(block: (RemoteCamera) -> T): T = CameraWifiHub.run(block)
+        override suspend fun <T> run(block: (RemoteCamera) -> T): T = CameraWifiHub.run { block(Shared(it)) }
+    }
+
+    /** Photos can be looked at in CamLink while others are copied. */
+    private class Shared(private val camera: RemoteCamera) : RemoteCamera by camera {
+        override fun download(item: CameraMediaItem, output: OutputStream, keepGoing: () -> Boolean, onProgress: (Long, Long) -> Unit): Boolean =
+            camera.download(item, output, { PhotosController.showInBetween(camera); keepGoing() }, onProgress)
     }
 
     /** Why a run has to stop. Asked several times a second. */

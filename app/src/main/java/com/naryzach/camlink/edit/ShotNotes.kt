@@ -88,16 +88,28 @@ class ShotNotes private constructor(main: Tiff.Ifd?, exposure: Tiff.Ifd?, gps: T
 
         /** Null when the file has none, or they can't be made out. [most] is how much of a file to search that can have them anywhere. */
         fun read(source: ByteSource, most: Long = 1L shl 26): ShotNotes? = runCatching {
-            val head = source.read(0, 16)
-            val start = String(head, 0, 4, Charsets.ISO_8859_1)
-            if (String(head, 4, 8, Charsets.ISO_8859_1) == "ftypcrx ") {
+            if (String(source.read(0, 16), 4, 8, Charsets.ISO_8859_1) == "ftypcrx ") {
                 val blocks = Cr3File(source).exif
                 fun list(name: String) = blocks[name]?.let { runCatching { Tiff(it).first }.getOrNull() }
                 return@runCatching ShotNotes(list("CMT1"), list("CMT2"), list("CMT4"))
             }
-            val tiff = if (start == "II*\u0000" || start == "MM\u0000*") Tiff(source) else Tiff(From(source, find(source, start, most) ?: return null))
+            val tiff = tiffIn(source, most) ?: return null
             ShotNotes(tiff.first, tiff.first.children(EXIF).firstOrNull(), tiff.first.children(GPS).firstOrNull())
         }.getOrNull()
+
+        /** The notes of a photo as the camera wrote them, unless it is a CR3, which has them in several blocks. */
+        fun tiffIn(source: ByteSource, most: Long): Tiff? {
+            val start = String(source.read(0, 4), Charsets.ISO_8859_1)
+            if (start == "II*\u0000" || start == "MM\u0000*") return Tiff(source)
+            return (if (start.startsWith("\u00FF\u00D8")) findInJpeg(source) else find(source, most))?.let { Tiff(From(source, it)) }
+        }
+
+        /** The shortest block for a JPEG that says which way up it is: [orientation] is a number from 1 to 8. Null when it is the right way up already. */
+        fun turned(orientation: Int): ByteArray? {
+            if (orientation !in 2..8) return null
+            return byteArrayOf(0xFF.toByte(), 0xE1.toByte(), 0, 34) + NAME + byteArrayOf('I'.code.toByte(), 'I'.code.toByte(), 42, 0, 8, 0, 0, 0) +
+                le(1, 2) + le(ORIENTATION, 2) + le(3, 2) + le(1, 4) + le(orientation, 4) + le(0, 4)
+        }
 
         /** Writes [jpeg] with [block] in it. */
         fun insert(jpeg: ByteArray, block: ByteArray?, out: OutputStream) {
@@ -118,10 +130,26 @@ class ShotNotes private constructor(main: Tiff.Ifd?, exposure: Tiff.Ifd?, gps: T
             return if (text(side) == negative) -angle else angle
         }
 
-        /** Where the notes begin in a JPEG, HEIF or PNG. It is easy to see from what is in front of them, so there is no need to understand the rest of the file. */
-        private fun find(source: ByteSource, start: String, most: Long): Long? {
-            val isJpeg = start.startsWith("\u00FF\u00D8")
-            val end = minOf(source.size, if (isJpeg) 1L shl 20 else most)
+        /** Where the notes begin in a JPEG. The blocks in front of the picture follow one another, and each says how long it is. */
+        private fun findInJpeg(source: ByteSource): Long? {
+            var at = 2L
+            while (at + JPEG_BLOCK_START <= minOf(source.size, JPEG_AT_MOST)) {
+                val block = source.read(at, JPEG_BLOCK_START)
+                val kind = block[1].toInt() and 0xFF
+                when {
+                    block[0] != 0xFF.toByte() -> return find(source, JPEG_AT_MOST) // not the way it should be
+                    kind == 0xFF -> at++ // there may be some more of these in front of a block
+                    kind == 0xDA || kind == 0xD9 -> return null // here the picture begins
+                    kind == 0xE1 && block.says(4, "Exif\u0000\u0000") && (block.says(10, "II*\u0000") || block.says(10, "MM\u0000*")) -> return at + 10
+                    else -> at += 2 + (block[2].toInt() and 0xFF shl 8 or (block[3].toInt() and 0xFF))
+                }
+            }
+            return null
+        }
+
+        /** Where the notes begin in a HEIF or PNG. It is easy to see from what is in front of them, so there is no need to understand the rest of the file. */
+        private fun find(source: ByteSource, most: Long): Long? {
+            val end = minOf(source.size, most)
             var at = 0L
             var much = FIRST_BLOCK
             while (at < end) {
@@ -142,6 +170,10 @@ class ShotNotes private constructor(main: Tiff.Ifd?, exposure: Tiff.Ifd?, gps: T
             }
             return null
         }
+
+        /** Enough of a block to see that it has the notes. */
+        private const val JPEG_BLOCK_START = 14
+        private const val JPEG_AT_MOST = 1L shl 20
 
         /** Mostly the notes are right at the start, and the file may be one that comes from a camera. */
         private const val FIRST_BLOCK = 1 shl 12
