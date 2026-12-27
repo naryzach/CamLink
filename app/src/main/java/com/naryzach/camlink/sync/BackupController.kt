@@ -45,7 +45,7 @@ import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.time.LocalDate
-import java.time.ZoneId
+import java.time.LocalDateTime
 import kotlin.math.abs
 
 /**
@@ -168,17 +168,28 @@ object BackupController {
         return true
     }
 
-    /** Leaves the photos on the cards alone that are older than today, after [getEverything]. */
-    fun onlyNew() {
-        SyncPrefs.setOptions { it.copy(sinceSec = -1) }
-        decideStart()
+    /** Backs up the photos from [day] on. Older ones stay on the cards, also those that were to be fetched until now. */
+    fun startFrom(day: LocalDate) {
+        val former = SyncPrefs.options.value.since
+        if (day == former) return
+        log(if (day == BackupPlan.EVERYTHING) "without a start date" else "starts on $day")
+        val before = if (former == null) BackupLedger.Amount() else ledger.leftAlone(BackupPlan.startOf(former))
+        val now = ledger.leftAlone(BackupPlan.startOf(day))
+        SyncPrefs.setOptions { it.copy(since = day) }
+        SyncPrefs.remember { it.startingAnew(before, now) }
+        _ui.update { if (it.fetching) it else State() }
+    }
+
+    /** Of the older files that are known to be on the cards, those that would be fetched too if the backup started on [day]. */
+    fun moreFrom(day: LocalDate): BackupLedger.Amount {
+        val former = SyncPrefs.options.value.since ?: return BackupLedger.Amount()
+        return SyncPrefs.memory.value.moreWhenStarting(ledger.leftAlone(BackupPlan.startOf(former)), ledger.leftAlone(BackupPlan.startOf(day)))
     }
 
     /** Fetches the photos too that are older than the backup. */
     fun getEverything() {
         if (_ui.value.fetching || vpnInTheWay()) return
-        SyncPrefs.setOptions { it.copy(sinceSec = 0) }
-        SyncPrefs.remember { it.copy(somethingNew = true, notBefore = 0) }
+        startFrom(BackupPlan.EVERYTHING)
         start(byHand = true, everything = true)
     }
 
@@ -190,11 +201,9 @@ object BackupController {
         if (CameraWifiHub.state.value.phase != CameraWifiHub.PhaseState.Connected) CameraWifiHub.release(CameraWifiHub.Consumer.AutoBackup)
     }
 
-    /** New means from today on, or from the last half day on when it is early in the morning. */
+    /** The backup starts when it is switched on, unless the user has chosen a start date. */
     private fun decideStart() {
-        if (SyncPrefs.options.value.sinceSec >= 0) return
-        val today = LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toEpochSecond()
-        SyncPrefs.setOptions { it.copy(sinceSec = minOf(today, System.currentTimeMillis() / 1000 - 12 * 3600)) }
+        if (SyncPrefs.options.value.since == null) startFrom(BackupPlan.firstDay(LocalDateTime.now()))
     }
 
     // --- when to fetch without being asked
@@ -305,20 +314,17 @@ object BackupController {
         // the phone would fall asleep in the middle of it. Held for a while at a time, so that it ends in any case
         val awake = app.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "camlink:fetch").apply { setReferenceCounted(false) }
         awake.acquire(AWAKE_MS)
+        val since = SyncPrefs.options.value.since ?: BackupPlan.firstDay(LocalDateTime.now())
         try {
-            if (everything) {
-                show("Checking what is on the server already…")
-                BackupSender.noteWhatIsThere()
-            }
-            show("Connecting to the camera…")
             log("fetching ${if (byHand) "because you asked for it" else "by itself"}")
-            val result = fetch(byHand, awake)
-            conclude(result, byHand)
+            if (everything || SyncPrefs.memory.value.unsureOfServer) lookAtServer(since, mustKnow = everything)
+            val result = if (stopAsked) BackupRun.Result(0, 0, null, 0, BackupRun.Stop.ByHand, null) else fetch(byHand, awake, since)
+            conclude(result, byHand, since)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log("${e.javaClass.simpleName} ${e.message ?: ""}".trim())
-            conclude(BackupRun.Result(0, 0, null, 0, null, e.message ?: e.javaClass.simpleName), byHand)
+            conclude(BackupRun.Result(0, 0, null, 0, null, e.message ?: e.javaClass.simpleName), byHand, since)
         } finally {
             LinkBus.setBackup("")
             awake.acquire(AFTERWARDS_MS) // then it lets go by itself
@@ -329,15 +335,28 @@ object BackupController {
         after = scope.launch { letRest() }
     }
 
-    private suspend fun fetch(byHand: Boolean, awake: PowerManager.WakeLock): BackupRun.Result {
+    /** A backup that has just been set up, for example on another phone, does not know yet what is on the server, and would fetch it once more. */
+    private fun lookAtServer(since: LocalDate, mustKnow: Boolean) {
+        show("Checking what is on the server already…")
+        try {
+            BackupSender.noteWhatIsThere(since)
+            if (SyncPrefs.options.value.since == since) SyncPrefs.remember { it.copy(unsureOfServer = false) }
+        } catch (e: IOException) {
+            if (mustKnow) throw e // it might fetch for hours what is there
+            log(e.message.orEmpty()) // nothing is sent twice, so not knowing only costs time. The next run looks again
+        }
+    }
+
+    private suspend fun fetch(byHand: Boolean, awake: PowerManager.WakeLock, since: LocalDate): BackupRun.Result {
         queue.clean()
-        val options = SyncPrefs.options.value
+        show("Connecting to the camera…")
+        val videos = SyncPrefs.options.value.videos
         val reason = Reasons(byHand)
         CameraWifiHub.acquire(app, CameraWifiHub.Consumer.AutoBackup, quiet = !byHand)
         try {
             var number = 0
             return BackupRun(
-                Hub, queue, ledger, options.sinceSec, options.videos,
+                Hub, queue, ledger, BackupPlan.startOf(since), videos,
                 room = { queueDir.usableSpace },
                 stop = reason::toStop,
                 onProgress = { p ->
@@ -350,6 +369,7 @@ object BackupController {
                 },
                 log = ::log,
                 picture = { file, item -> PhotoPicture.tile(app, PhotoFile(item.filename, file.length(), item.epochSeconds, file = file)) },
+                newStart = SyncPrefs.memory.value.newStart,
             ).go()
         } finally {
             CameraWifiHub.release(CameraWifiHub.Consumer.AutoBackup)
@@ -407,10 +427,12 @@ object BackupController {
         LinkBus.setBackup(message)
     }
 
-    private fun conclude(ended: BackupRun.Result, byHand: Boolean) {
+    /** [since]: the start date that the run went by. */
+    private fun conclude(ended: BackupRun.Result, byHand: Boolean, since: LocalDate) {
         val result = if (stopAsked) ended.because(BackupRun.Stop.ByHand) else ended
         if (result.stop == BackupRun.Stop.CameraInUse) LinkBus.endQuiet() // it wants the phone's position now
-        SyncPrefs.remember { it.after(result, byHand, shotMeanwhile, System.currentTimeMillis()) }
+        val otherStart = SyncPrefs.options.value.since.let { it != null && it != since }
+        SyncPrefs.remember { it.after(result, byHand, shotMeanwhile, System.currentTimeMillis(), otherStart) }
         val problem = result.problem
         val fetched = if (result.fetched == 0) "" else "${photos(result.fetched)} fetched from the camera. "
         val message = when {

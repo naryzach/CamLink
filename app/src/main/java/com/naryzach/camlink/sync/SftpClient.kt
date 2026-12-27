@@ -104,7 +104,7 @@ object SftpClient {
  * Goes through the folders on the server, newest first, only as far as it is asked to. The backup names its folders by date, so the name tells which
  * is the newest.
  */
-class NasWalk(base: String) {
+class NasWalk(base: String, /** Folders that need not be looked into, by their name. */ private val skip: (String) -> Boolean = { false }) {
     private class Folder(val path: String, val depth: Int)
 
     private val folders = ArrayDeque(listOf(Folder(base, 0)))
@@ -126,7 +126,7 @@ class NasWalk(base: String) {
             // .hidden, and what a NAS keeps next to the user's files (@eaDir, #recycle, $RECYCLE.BIN)
             val shown = entries.filterNot { it.name.first() in ".@#$" || it.name == "lost+found" }
             out += shown.filter { !it.isDir && !it.name.endsWith(".part") }.map { RemoteFile(it.name, SftpSession.join(folder.path, it.name), it.sizeBytes, it.mtimeSec) }
-            if (folder.depth < MAX_DEPTH) shown.filter { it.isDir }.sortedBy { it.name }.forEach { folders.addFirst(Folder(SftpSession.join(folder.path, it.name), folder.depth + 1)) }
+            if (folder.depth < MAX_DEPTH) shown.filter { it.isDir && !skip(it.name) }.sortedBy { it.name }.forEach { folders.addFirst(Folder(SftpSession.join(folder.path, it.name), folder.depth + 1)) }
         }
         return out.sortedWith(compareByDescending<RemoteFile> { it.mtimeEpochSec }.thenByDescending { it.filename })
     }

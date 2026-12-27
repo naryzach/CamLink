@@ -13,7 +13,7 @@ class BackupRun(
     private val camera: Session,
     private val queue: BackupQueue,
     private val ledger: BackupLedger,
-    /** See [BackupPlan.of]. */
+    /** For this, [videos] and [newStart] see [BackupPlan.of]. */
     private val sinceSec: Long,
     private val videos: Boolean,
     /** Free storage on the phone, in bytes. */
@@ -25,6 +25,7 @@ class BackupRun(
     /** Makes a small picture from a file that has arrived, for the list of what is on the server. Null when it can't; then the camera's has to do. */
     private val picture: (File, CameraMediaItem) -> ByteArray? = { _, _ -> null },
     private val nowSec: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val newStart: Boolean = false,
 ) {
     /** The way to the camera. A connection that was lost comes back by itself. */
     interface Session {
@@ -81,7 +82,7 @@ class BackupRun(
             return Result(0, 0, null, 0, null, e.message)
         }
         val waiting = queue.items().map { it.shot }.groupBy { it.name.lowercase() }
-        val plan = BackupPlan.of(files, sinceSec, videos) { shot ->
+        val plan = BackupPlan.of(files, sinceSec, videos, newStart) { shot ->
             val entry = ledger.find(shot)
             when {
                 waiting[shot.name.lowercase()].orEmpty().any { it.sameAs(shot) } -> BackupPlan.Known.Waiting

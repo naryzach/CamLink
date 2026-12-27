@@ -8,22 +8,30 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,7 +40,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +51,10 @@ import com.naryzach.camlink.data.CameraPrefs
 import com.naryzach.camlink.link.LinkService
 import com.naryzach.camlink.link.VpnPause
 import com.naryzach.camlink.sync.BackupController
+import com.naryzach.camlink.sync.BackupLedger
+import com.naryzach.camlink.sync.BackupMemory
+import com.naryzach.camlink.sync.BackupOptions
+import com.naryzach.camlink.sync.BackupPlan
 import com.naryzach.camlink.sync.BackupSender
 import com.naryzach.camlink.sync.SftpConfig
 import com.naryzach.camlink.sync.SyncPrefs
@@ -48,11 +62,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 private val SENT_FMT = DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.US)
+private val DAY_FMT = DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.US)
 
 /** The backup: how it stands, what it does by itself, and the server it goes to. */
 @Composable
@@ -181,6 +197,7 @@ private fun AutomaticSection(config: SftpConfig) {
     val fetch by BackupController.ui.collectAsStateWithLifecycle()
     val tailscale = remember { VpnPause.tailscaleInstalled(context) }
     var askForAll by remember { mutableStateOf(false) }
+    var askForDay by rememberSaveable { mutableStateOf(false) }
 
     Section("Automatic backup") {
         SwitchRow(
@@ -197,6 +214,11 @@ private fun AutomaticSection(config: SftpConfig) {
                     "Your other apps are without Tailscale for that time too.",
                 settings.pauseTailscale,
             ) { on -> CameraPrefs.update { it.copy(pauseTailscale = on) } }
+        }
+        Line()
+        StartDate(options, memory, enabled = !fetch.fetching) { askForDay = true }
+        if (options.since != BackupPlan.EVERYTHING && memory.leftOut > 0) {
+            TextButton(onClick = { askForAll = true }, enabled = config.isConfigured && !fetch.fetching) { Text("Back them up too…", maxLines = 1) }
         }
         Line()
         SwitchRow("Videos too", "They are large, so getting them takes long and uses the camera's battery.", options.videos) { BackupController.setVideos(it) }
@@ -216,17 +238,14 @@ private fun AutomaticSection(config: SftpConfig) {
                 SyncPrefs.setOptions { it.copy(onlyWhileCharging = on) }
             }
         }
-        if (options.sinceSec == 0L) {
-            Line()
-            Muted("Older photos on the camera's cards are backed up as well.")
-            TextButton(onClick = { BackupController.onlyNew() }) { Text("Only new ones from now on", maxLines = 1) }
-        } else if (memory.leftOut > 0) {
-            Line()
-            Muted("${memory.leftOut} older ${if (memory.leftOut == 1) "photo" else "photos"} on the camera's cards (${BackupSender.size(memory.leftOutBytes)}) are not backed up.")
-            TextButton(onClick = { askForAll = true }, enabled = config.isConfigured && !fetch.fetching) { Text("Back them up too…", maxLines = 1) }
-        }
     }
 
+    if (askForDay) {
+        StartDateDialog(options) { day ->
+            askForDay = false
+            if (day != null) BackupController.startFrom(day)
+        }
+    }
     if (askForAll) {
         AlertDialog(
             onDismissRequest = { askForAll = false },
@@ -249,6 +268,80 @@ private fun AutomaticSection(config: SftpConfig) {
         )
     }
 }
+
+/** From which day on photos are backed up, and what that leaves out. */
+@Composable
+private fun StartDate(options: BackupOptions, memory: BackupMemory, enabled: Boolean, onChoose: () -> Unit) {
+    val what = if (options.videos) "Photos and videos" else "Photos"
+    val from = when (val day = options.since) {
+        null -> "$what are backed up from the day on which you switch this on, or from a day that you choose."
+        BackupPlan.EVERYTHING -> "None: all ${what.lowercase()} on the camera's cards are backed up."
+        else -> "$what taken on ${DAY_FMT.format(day)} or later are backed up."
+    }
+    val older = when {
+        options.since == null || options.since == BackupPlan.EVERYTHING -> ""
+        memory.leftOut == 1 -> " 1 older photo on the camera's cards is not."
+        memory.leftOut > 0 -> " ${memory.leftOut} older photos on the camera's cards (${BackupSender.size(memory.leftOutBytes)}) are not."
+        else -> " Older ones stay on the camera's cards."
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Start date", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+            Muted(from + older)
+        }
+        TextButton(onClick = onChoose, enabled = enabled, modifier = Modifier.padding(start = 8.dp)) { Text(if (options.since == null) "Choose" else "Change", maxLines = 1) }
+    }
+}
+
+/** Calls [onDone] with the day, or with null when the user leaves it as it is. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StartDateDialog(options: BackupOptions, onDone: (LocalDate?) -> Unit) {
+    // a phone whose clock was reset may be in another century
+    val today = remember { maxOf(LocalDate.now(), FIRST_DAY) }
+    val shown = options.since?.takeIf { it in FIRST_DAY..today } ?: today
+    val state = rememberDatePickerState(
+        // the calendar counts its days in UTC
+        initialSelectedDateMillis = shown.toEpochDay() * DAY_MS,
+        yearRange = FIRST_DAY.year..today.year,
+        selectableDates = remember {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis <= today.toEpochDay() * DAY_MS
+                override fun isSelectableYear(year: Int) = year <= today.year
+            }
+        },
+    )
+    val day = state.selectedDateMillis?.let { LocalDate.ofEpochDay(it / DAY_MS) }
+    val more by produceState(BackupLedger.Amount(), day) { value = withContext(Dispatchers.IO) { day?.let { BackupController.moreFrom(it) } ?: BackupLedger.Amount() } }
+    DatePickerDialog(
+        onDismissRequest = { onDone(null) },
+        confirmButton = { TextButton(onClick = { onDone(day) }, enabled = day != null) { Text("OK") } },
+        dismissButton = { TextButton(onClick = { onDone(null) }) { Text("Cancel") } },
+        // by itself it reaches below the lower edge of a screen that is not high
+        modifier = Modifier.heightIn(max = (LocalConfiguration.current.screenHeightDp * 0.85f).dp),
+    ) {
+        DatePicker(
+            state = state,
+            modifier = Modifier.verticalScroll(rememberScrollState()), // it is higher than a phone that lies on its side
+            title = { Text("Back up photos ${if (options.videos) "and videos " else ""}taken since", modifier = Modifier.padding(start = 24.dp, end = 12.dp, top = 16.dp)) },
+            headline = {
+                Text(
+                    if (more.files > 0) "${photos(more.files)} more (${BackupSender.size(more.bytes)}). Getting them from the camera takes about ${hours(more.bytes)}."
+                    else "Older ones stay on the camera's cards.",
+                    minLines = 2, // so that the calendar does not move under the finger
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 12.dp),
+                )
+            },
+            showModeToggle = false,
+        )
+    }
+}
+
+private const val DAY_MS = 86_400_000L
+
+/** Where the calendar begins. */
+private val FIRST_DAY = LocalDate.of(2010, 1, 1)
 
 /** At the 75 megabits a second that a Canon R6 Mark II sends. */
 private fun hours(bytes: Long): String {

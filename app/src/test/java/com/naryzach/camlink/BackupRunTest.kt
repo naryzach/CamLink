@@ -93,8 +93,9 @@ class BackupRunTest {
         session: BackupRun.Session = Direct(camera),
         room: () -> Long = { 100_000_000_000 },
         progress: (BackupRun.Progress) -> Unit = {},
+        newStart: Boolean = false,
         stop: (Int?) -> Stop? = { null },
-    ) = BackupRun(session, queue, ledger, since, videos = false, room, stop, progress, nowSec = { today + 100 }).go()
+    ) = BackupRun(session, queue, ledger, since, videos = false, room, stop, progress, nowSec = { today + 100 }, newStart = newStart).go()
 
     @Test
     fun `fetches what is new, newest first, and leaves old photos alone`() = runTest {
@@ -162,6 +163,18 @@ class BackupRunTest {
         val result = look(camera, since = 0)
         assertEquals(5, result.fetched)
         assertEquals(0, result.leftOut)
+    }
+
+    @Test
+    fun `goes by the start date, and does not fetch what is on the server already`() = runTest {
+        val camera = PretendCamera(mutableMapOf(1 to (1..6).map { photo(it, at = today - it * day) }))
+        // another phone has sent two of them, and more from before
+        ledger.add((2..5).map { photo(it, at = today - it * day) }.map { BackupLedger.Entry(Shot(it.filename, it.sizeBytes, it.epochSeconds), "/photos/${it.filename}", today) })
+        assertEquals(1, look(camera, since = today - 2 * day, newStart = true).fetched)
+        assertEquals(listOf("L59A0001.CR3"), camera.handedOver)
+        assertEquals("known from now on", BackupLedger.Amount(1, photo(6).sizeBytes), ledger.leftAlone(0))
+        assertEquals(1, look(camera, since = today - 6 * day, newStart = true).fetched)
+        assertEquals(listOf("L59A0001.CR3", "L59A0006.CR3"), camera.handedOver)
     }
 
     @Test

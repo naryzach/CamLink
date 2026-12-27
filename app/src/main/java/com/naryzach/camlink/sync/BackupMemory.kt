@@ -17,16 +17,34 @@ data class BackupMemory(
     /** When the camera was last heard or connected (milliseconds since 1970). */
     val lastContact: Long = 0L,
     val lastSentSec: Long = 0L,
+    /** The start date was chosen, and the camera's cards have not been looked at since. */
+    val newStart: Boolean = false,
+    /** The start date was chosen, and nobody has looked since whether the server has photos that this phone knows nothing of. */
+    val unsureOfServer: Boolean = false,
 ) {
-    /** How it goes on after a run that ended at [now]. [shotMeanwhile]: the camera has taken a photo since the run looked at its cards. */
-    fun after(result: BackupRun.Result, byHand: Boolean, shotMeanwhile: Boolean, now: Long): BackupMemory {
-        val seen = if (result.leftOut == null) this else copy(leftOut = result.leftOut, leftOutBytes = result.leftOutBytes)
+    /**
+     * How it goes on after a run that ended at [now]. [shotMeanwhile]: the camera has taken a photo since the run looked at its cards.
+     * [otherStart]: the user has chosen another start date since the run began, so it looked for the wrong photos.
+     */
+    fun after(result: BackupRun.Result, byHand: Boolean, shotMeanwhile: Boolean, now: Long, otherStart: Boolean = false): BackupMemory {
+        val seen = if (result.leftOut == null || otherStart) this else copy(leftOut = result.leftOut, leftOutBytes = result.leftOutBytes, newStart = false)
         return when {
+            otherStart -> seen.copy(somethingNew = true, notBefore = 0L)
             result.stop != null -> seen.copy(somethingNew = true, notBefore = now + pauseAfter(result.stop))
             result.problem != null -> seen.copy(somethingNew = true, failures = failures + 1, notBefore = now + BackupTrigger.pauseAfter(failures + 1))
             else -> seen.copy(somethingNew = shotMeanwhile, failures = 0, notBefore = 0L, emptyRuns = if (byHand || result.fetched > 0) 0 else emptyRuns + 1)
         }
     }
+
+    /** With another start date. Of the files that were left alone, [before] were to be fetched anyway with the former one, and [now] are with this one. */
+    fun startingAnew(before: BackupLedger.Amount, now: BackupLedger.Amount): BackupMemory = copy(
+        newStart = true, unsureOfServer = true, somethingNew = true, failures = 0, emptyRuns = 0, notBefore = 0L,
+        leftOut = (leftOut + before.files - now.files).coerceAtLeast(0), leftOutBytes = (leftOutBytes + before.bytes - now.bytes).coerceAtLeast(0L),
+    )
+
+    /** What [startingAnew] would fetch in addition. Files that are no longer on the cards still have their line in the ledger, so not more than was left out last. */
+    fun moreWhenStarting(before: BackupLedger.Amount, now: BackupLedger.Amount) =
+        BackupLedger.Amount((now.files - before.files).coerceIn(0, leftOut), (now.bytes - before.bytes).coerceIn(0L, leftOutBytes))
 
     private fun pauseAfter(stop: Stop): Long = when (stop) {
         Stop.ByHand -> 3 * 60

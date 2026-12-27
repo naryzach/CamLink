@@ -13,6 +13,7 @@ import com.naryzach.camlink.sync.BackupTrigger
 import com.naryzach.camlink.sync.BackupTrigger.Wait
 import com.naryzach.camlink.sync.Shot
 import com.naryzach.camlink.sync.StopRule
+import com.naryzach.camlink.sync.startDateOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -23,6 +24,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.ZoneId
 
 /** The parts of the backup that need neither a camera nor a server. */
@@ -58,6 +61,7 @@ class BackupPartsTest {
         assertEquals(false, again.find(old)?.uploaded)
         assertNull(again.find(sent.copy(name = "L59A0002.CR3")))
         assertEquals(1, again.uploaded)
+        assertEquals(BackupLedger.Amount(1, 29_000_000), again.leftAlone(0))
     }
 
     @Test
@@ -68,6 +72,17 @@ class BackupPartsTest {
         ledger.add(BackupLedger.Entry(shot, "/photos/x/L59A0000.CR3", today))
         assertEquals(true, ledger.find(shot)?.uploaded)
         assertEquals(2, ledger.changes.value)
+    }
+
+    @Test
+    fun `counts what was left alone since a day`() {
+        val ledger = BackupLedger(File(folder.root, "ledger.txt"))
+        val shots = (1..5).map { Shot("L59A000$it.CR3", 1000, today - it * day) }
+        ledger.add(shots.map { BackupLedger.Entry(it, "", today) })
+        assertEquals(BackupLedger.Amount(3, 3000), ledger.leftAlone(today - 3 * day))
+        ledger.add(BackupLedger.Entry(shots[1], "/photos/2026/2026-12-21/L59A0002.CR3", today)) // backed up later
+        assertEquals(BackupLedger.Amount(2, 2000), ledger.leftAlone(today - 3 * day))
+        assertEquals(BackupLedger.Amount(), ledger.leftAlone(today))
     }
 
     @Test
@@ -150,6 +165,56 @@ class BackupPartsTest {
     }
 
     @Test
+    fun `an earlier start date fetches what was left out since then`() {
+        val files = (1..10).map { item("P_$it.CR3", today - it * day) }
+        val plan = plan(files, since = today - 3 * day, known = files.associate { it.filename to Known.LeftOut })
+        assertEquals(listOf("P_1.CR3", "P_2.CR3", "P_3.CR3"), plan.fetch.map { it.filename })
+        assertEquals(7, plan.leftOut)
+    }
+
+    @Test
+    fun `a later start date leaves out what was not fetched yet, however much of the card is known`() {
+        val files = List(50) { item("SENT_$it.CR3", today - 5 * day) } + List(4) { item("WAITING_$it.CR3", today - 2 * day) } + item("NEW.CR3", today)
+        fun fetched(newStart: Boolean) = BackupPlan.of(files, today - day, videos = false, newStart) { shot -> Known.OnServer.takeIf { shot.name.startsWith("SENT") } }
+        assertEquals("they look like photos from a camera whose clock was reset", 5, fetched(newStart = false).fetch.size)
+        val plan = fetched(newStart = true)
+        assertEquals(listOf("NEW.CR3"), plan.fetch.map { it.filename })
+        assertEquals(4, plan.skip.size)
+        assertEquals(4, plan.leftOut)
+    }
+
+    @Test
+    fun `starts on the day on which it is switched on, or on the day before when it is morning`() {
+        assertEquals(LocalDate.of(2026, 12, 26), BackupPlan.firstDay(LocalDateTime.of(2026, 12, 26, 23, 59)))
+        assertEquals(LocalDate.of(2026, 12, 26), BackupPlan.firstDay(LocalDateTime.of(2026, 12, 26, 12, 0)))
+        assertEquals(LocalDate.of(2026, 12, 25), BackupPlan.firstDay(LocalDateTime.of(2026, 12, 26, 11, 59)))
+    }
+
+    @Test
+    fun `a start date begins at midnight where the phone is`() {
+        val west = ZoneId.of("America/Los_Angeles")
+        assertEquals(Instant.parse("2026-12-23T08:00:00Z").epochSecond, BackupPlan.startOf(LocalDate.of(2026, 12, 23), west))
+        assertEquals("also photos without a time", 0L, BackupPlan.startOf(BackupPlan.EVERYTHING, west))
+    }
+
+    @Test
+    fun `what an older version stored becomes a start date`() {
+        val midnightInTheWest = Instant.parse("2026-12-23T08:00:00Z").epochSecond
+        assertEquals(LocalDate.of(2026, 12, 23), startDateOf(midnightInTheWest, ZoneId.of("America/Los_Angeles")))
+        assertEquals(LocalDate.of(2026, 12, 23), startDateOf(midnightInTheWest, ZoneId.of("America/New_York")))
+        assertEquals(BackupPlan.EVERYTHING, startDateOf(0, ZoneId.of("America/New_York")))
+        assertNull(startDateOf(-1, ZoneId.of("America/New_York")))
+    }
+
+    @Test
+    fun `folders from long before the start date need not be looked into`() {
+        val start = LocalDate.of(2027, 1, 1)
+        val names = listOf("2025", "2026", "2027", "2026-12-29", "2026-12-30", "2027-01-01", "undated", "Holidays", "2026-02-31", "1080")
+        assertEquals(listOf("2025", "2026-12-29"), names.filter { BackupPlan.isBefore(it, start) })
+        assertEquals(emptyList<String>(), names.filter { BackupPlan.isBefore(it, BackupPlan.EVERYTHING) })
+    }
+
+    @Test
     fun `videos only when they are wanted, and old ones never by accident`() {
         val photos = List(100) { item("P_$it.JPG", today - 30 * day) }
         val videos = List(20) { item("V_$it.MP4", today - 30 * day) } + item("V_NEW.MP4", today)
@@ -197,6 +262,33 @@ class BackupPartsTest {
         assertEquals(3, memory.failures)
         assertTrue(memory.somethingNew)
         assertEquals("the cards were not looked at", 5, memory.leftOut)
+    }
+
+    @Test
+    fun `another start date is kept in mind until the cards have been looked at`() {
+        val now = 1_000_000_000_000L
+        // 600 photos were left out, and 100 of them are from after the new start date
+        val chosen = BackupMemory(leftOut = 600, leftOutBytes = 6000, failures = 3, emptyRuns = 2, notBefore = now + 1)
+            .startingAnew(before = BackupLedger.Amount(), now = BackupLedger.Amount(100, 1000))
+        assertEquals(BackupMemory(somethingNew = true, leftOut = 500, leftOutBytes = 5000, newStart = true, unsureOfServer = true), chosen)
+        val back = chosen.startingAnew(before = BackupLedger.Amount(100, 1000), now = BackupLedger.Amount())
+        assertEquals("changed one's mind", 600 to 6000L, back.leftOut to back.leftOutBytes)
+
+        val unreachable = chosen.after(BackupRun.Result(0, 0, null, 0, null, "no Wi-Fi"), byHand = false, shotMeanwhile = false, now)
+        assertTrue(unreachable.newStart)
+        assertFalse("the rest is known by then", chosen.after(ended(Stop.CameraBattery), byHand = false, shotMeanwhile = false, now).newStart)
+        assertEquals("only a look at the server changes that", BackupMemory(leftOut = 7, leftOutBytes = 700, unsureOfServer = true), chosen.after(ended(fetched = 4), byHand = false, shotMeanwhile = false, now))
+
+        val meanwhile = chosen.after(ended(fetched = 4), byHand = false, shotMeanwhile = false, now, otherStart = true)
+        assertEquals("the run had the former date, so another one follows at once", chosen, meanwhile)
+    }
+
+    @Test
+    fun `says how much more an earlier start date fetches`() {
+        val memory = BackupMemory(leftOut = 600, leftOutBytes = 6000)
+        assertEquals(BackupLedger.Amount(90, 900), memory.moreWhenStarting(before = BackupLedger.Amount(10, 100), now = BackupLedger.Amount(100, 1000)))
+        assertEquals("a later one", BackupLedger.Amount(), memory.moreWhenStarting(before = BackupLedger.Amount(10, 100), now = BackupLedger.Amount()))
+        assertEquals("the card was erased", BackupLedger.Amount(), BackupMemory().moreWhenStarting(before = BackupLedger.Amount(), now = BackupLedger.Amount(100, 1000)))
     }
 
     @Test

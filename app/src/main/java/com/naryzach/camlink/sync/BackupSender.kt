@@ -16,6 +16,8 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.jcraft.jsch.ChannelSftp
+import com.jcraft.jsch.SftpException
 import com.naryzach.camlink.data.PhotoStore
 import com.naryzach.camlink.data.SavedPhoto
 import com.naryzach.camlink.eos.CameraWifiHub
@@ -43,6 +45,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -317,16 +320,17 @@ object BackupSender {
     /** While the app is bound to the camera's network, the server is only reachable over another one. */
     fun factory(): javax.net.SocketFactory? = if (CameraWifiHub.busy) EosConnector.findInternetSocketFactory(app) else null
 
-    /** Notes which photos are on the server already, so that they are not fetched from the camera once more. */
-    fun noteWhatIsThere() {
+    /** Notes which photos from [since] on are on the server already, so that they are not fetched from the camera once more. */
+    fun noteWhatIsThere(since: LocalDate) {
         val config = SyncPrefs.current
         try {
             SftpSession.open(config, factory()).use { session ->
                 trust(session.fingerprint)
-                val walk = NasWalk(config.folder)
+                val walk = NasWalk(config.folder) { BackupPlan.isBefore(it, since) }
+                val fromSec = BackupPlan.startOf(since.minusDays(2))
                 var files = 0
                 while (!walk.finished) {
-                    val found = walk.next(session, atLeast = 500)
+                    val found = walk.next(session, atLeast = 500).filter { it.mtimeEpochSec <= 0 || it.mtimeEpochSec >= fromSec }
                     files += found.size
                     val news = found.map { BackupLedger.Entry(Shot(it.filename, it.sizeBytes, it.mtimeEpochSec), it.remotePath, System.currentTimeMillis() / 1000) }
                         .filter { BackupController.ledger.find(it.shot)?.uploaded != true }
@@ -335,6 +339,8 @@ object BackupSender {
                 log("$files files on the server already")
             }
         } catch (e: Exception) {
+            // the folder is made when the first photo is sent
+            if (e is SftpException && e.id == ChannelSftp.SSH_FX_NO_SUCH_FILE) return log("nothing on the server yet")
             throw IOException("CamLink could not look what is on the server already. ${SftpClient.explain(e)}${hint(config)}", e)
         }
     }

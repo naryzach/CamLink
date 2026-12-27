@@ -251,6 +251,7 @@ class SftpSessionTest {
             assertFalse(walk.finished)
             assertEquals(listOf("B.JPG", "A.JPG"), walk.next(it, atLeast = 100).map { f -> f.filename })
             assertTrue(walk.finished)
+            assertEquals(listOf("D.CR3", "C.CR3"), NasWalk("/photos") { name -> name == "2025" || name == "2026-12-22" }.next(it, atLeast = 100).map { f -> f.filename })
         }
     }
 

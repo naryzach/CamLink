@@ -19,6 +19,7 @@ import com.naryzach.camlink.sync.SftpConfig
 import com.naryzach.camlink.sync.SyncPrefs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -28,7 +29,8 @@ import kotlin.concurrent.thread
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op explore
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op write --es chr 00020002 --es hex 0a
  *   adb shell am broadcast -n com.naryzach.camlink.debug/com.naryzach.camlink.DebugReceiver --es op on
- * In place of taps: on, off, pause, resume, wake (connect to a sleeping camera), photosopen, photosleave, getphotos, autobackup (--ez on true).
+ * In place of taps: on, off, pause, resume, wake (connect to a sleeping camera), photosopen, photosleave, getphotos, autobackup (--ez on true),
+ * startdate (--es day 2026-12-23).
  */
 class DebugReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -171,6 +173,7 @@ class DebugReceiver : BroadcastReceiver() {
             "pausetailscale" -> CameraPrefs.update { it.copy(pauseTailscale = intent.getBooleanExtra("on", true)) }
             "getphotos" -> BackupController.getNow()
             "autobackup" -> BackupController.setAutomatic(intent.getBooleanExtra("on", true))
+            "startdate" -> BackupController.startFrom(LocalDate.parse(intent.getStringExtra("day") ?: return))
             // a server for tests: --es host 10.0.2.2 --ei port 2222 --es user test --es password ... --es dir /photos
             "server" -> {
                 SyncPrefs.save(

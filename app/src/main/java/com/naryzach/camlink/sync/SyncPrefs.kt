@@ -9,6 +9,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.KeyStore
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -18,8 +21,8 @@ import javax.crypto.spec.GCMParameterSpec
 data class BackupOptions(
     /** New photos are fetched from the camera and sent to the server without being asked for. */
     val automatic: Boolean = false,
-    /** Photos taken before this (seconds since 1970) are left on the card. 0 = all of them are wanted, less than 0 = not decided yet. */
-    val sinceSec: Long = -1L,
+    /** The start date: photos from before this day are left on the card. [BackupPlan.EVERYTHING]: all of them are wanted. Null: not decided yet. */
+    val since: LocalDate? = null,
     val videos: Boolean = false,
     /** Fetch only while the phone is charging. */
     val onlyWhileCharging: Boolean = false,
@@ -28,6 +31,13 @@ data class BackupOptions(
     /** Send only over a network that does not cost anything. */
     val wifiOnly: Boolean = true,
 )
+
+/** Up to 0.3.0 the start date was kept as a moment: in seconds since 1970, 0 for everything, and less than 0 when it was not decided yet. */
+internal fun startDateOf(sinceSec: Long, zone: ZoneId): LocalDate? = when {
+    sinceSec < 0 -> null
+    sinceSec == 0L -> BackupPlan.EVERYTHING
+    else -> Instant.ofEpochSecond(sinceSec).atZone(zone).toLocalDate()
+}
 
 /**
  * Stores SFTP settings in SharedPreferences with secrets (password, SSH key, key passphrase)
@@ -61,6 +71,7 @@ object SyncPrefs {
         _options.value = readOptions()
         _memory.value = readMemory()
         initialized = true
+        if (prefs.contains("since_sec")) setOptions { it } // from now on as a day, before the phone travels to another time zone
     }
 
     @Synchronized
@@ -90,11 +101,13 @@ object SyncPrefs {
     @Synchronized
     fun setOptions(change: (BackupOptions) -> BackupOptions) {
         val next = change(_options.value)
-        prefs.edit()
-            .putBoolean("automatic", next.automatic).putLong("since_sec", next.sinceSec).putBoolean("videos", next.videos)
+        val edit = prefs.edit()
+            .putBoolean("automatic", next.automatic).putBoolean("videos", next.videos)
             .putBoolean("only_charging", next.onlyWhileCharging).putBoolean("auto_sync", next.phonePhotos).putBoolean("wifi_only", next.wifiOnly)
             .remove("auto_backup_shooting") // replaced by "automatic"
-            .apply()
+            .remove("since_sec") // replaced by "since_day"
+        if (next.since == null) edit.remove("since_day") else edit.putLong("since_day", next.since.toEpochDay())
+        edit.apply()
         _options.value = next
     }
 
@@ -105,13 +118,14 @@ object SyncPrefs {
         prefs.edit()
             .putBoolean("something_new", next.somethingNew).putInt("failures", next.failures).putInt("empty_runs", next.emptyRuns).putLong("not_before", next.notBefore)
             .putInt("left_out", next.leftOut).putLong("left_out_bytes", next.leftOutBytes).putLong("last_contact", next.lastContact).putLong("last_sync_sec", next.lastSentSec)
+            .putBoolean("new_start", next.newStart).putBoolean("unsure_of_server", next.unsureOfServer)
             .apply()
         _memory.value = next
     }
 
     private fun readOptions() = BackupOptions(
         automatic = prefs.getBoolean("automatic", false),
-        sinceSec = prefs.getLong("since_sec", -1L),
+        since = if (prefs.contains("since_day")) LocalDate.ofEpochDay(prefs.getLong("since_day", 0L)) else startDateOf(prefs.getLong("since_sec", -1L), ZoneId.systemDefault()),
         videos = prefs.getBoolean("videos", false),
         onlyWhileCharging = prefs.getBoolean("only_charging", false),
         phonePhotos = prefs.getBoolean("auto_sync", false),
@@ -127,6 +141,8 @@ object SyncPrefs {
         leftOutBytes = prefs.getLong("left_out_bytes", 0L),
         lastContact = prefs.getLong("last_contact", 0L),
         lastSentSec = prefs.getLong("last_sync_sec", 0L),
+        newStart = prefs.getBoolean("new_start", false),
+        unsureOfServer = prefs.getBoolean("unsure_of_server", false),
     )
 
     private fun readConfig(): SftpConfig = SftpConfig(

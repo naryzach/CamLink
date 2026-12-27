@@ -31,6 +31,9 @@ class BackupLedger(private val file: File) {
         val uploaded: Boolean get() = remotePath.isNotEmpty()
     }
 
+    /** How many files, and how large they are together. */
+    data class Amount(val files: Int = 0, val bytes: Long = 0L)
+
     private val byName = HashMap<String, MutableList<Entry>>()
     private var loaded = false
 
@@ -55,6 +58,20 @@ class BackupLedger(private val file: File) {
         load()
         val same = byName[shot.name.lowercase()]?.filter { it.shot.sameAs(shot) } ?: return null
         return same.firstOrNull { it.uploaded } ?: same.firstOrNull()
+    }
+
+    /** The files that were left alone although they are from [fromSec] or later. */
+    @Synchronized
+    fun leftAlone(fromSec: Long): Amount {
+        load()
+        var files = 0
+        var bytes = 0L
+        for (same in byName.values) for (entry in same) {
+            if (entry.uploaded || entry.shot.takenSec < fromSec || same.any { it.uploaded && it.shot.sameAs(entry.shot) }) continue
+            files++
+            bytes += entry.shot.sizeBytes
+        }
+        return Amount(files, bytes)
     }
 
     @Synchronized
