@@ -13,8 +13,8 @@ android {
         // Android 13: the companion-device presence callbacks and the new GATT callbacks are all there, so there is one code path
         minSdk = 33
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.3.0"
     }
 
     buildTypes {
